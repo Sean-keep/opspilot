@@ -1,5 +1,12 @@
 # OpsPilot — OPTIONAL local quickstart. Not the product's runtime.
 #
+# WARNING: this stack runs with OPSPILOT_ENV=dev by default (docs/CORS on,
+# secrets inline from your env file) and controls real servers over SSH.
+# The web port is therefore bound to 127.0.0.1 ONLY. Do not widen it to
+# 0.0.0.0 / a LAN address to "just check from another machine" — that
+# publishes a dev-mode control plane to the network. For anything beyond
+# your own workstation use the systemd deployment behind TLS.
+#
 # The product runs as two systemd units on a plain Ubuntu/Debian host; see
 # README "Ubuntu systemd 部署" for that path and "硬约束" for why containers
 # are not it. This file exists only so the stack can be stood up locally in a
@@ -159,7 +166,7 @@ services:
       target: web
       args: *build-args
     ports:
-      - "${OPSPILOT_QUICKSTART_PORT:-8088}:80"
+      - "127.0.0.1:${OPSPILOT_QUICKSTART_PORT:-8088}:80"
     depends_on:
       api:
         condition: service_healthy

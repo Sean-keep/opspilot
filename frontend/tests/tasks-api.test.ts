@@ -181,8 +181,13 @@ describe('task event stream', () => {
     window.localStorage.clear()
   })
 
-  it('authenticates through the query parameter and binds named events', () => {
+  it('mints a ticket and binds named events', async () => {
     setStoredToken('tok-123')
+    const fetchMock = vi.fn(
+      async (_url: string, _init?: RequestInit): Promise<Response> =>
+        jsonResponse(200, { ticket: 'ticket-abc', expires_in: 60 }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
     const listeners: Record<string, (event: MessageEvent<string>) => void> = {}
     let openedUrl = ''
 
@@ -208,9 +213,13 @@ describe('task event stream', () => {
       onDone: (f) => seen.push(`done:${f.status}`),
     })
     source.open()
+    await vi.waitFor(() => expect(openedUrl).not.toBe(''))
 
-    // EventSource cannot set headers, so the token travels in the URL.
-    expect(openedUrl).toBe('/api/v1/tasks/12/events?token=tok-123')
+    // The access token only ever rides the Authorization header of the
+    // ticket request; the stream URL carries the single-use ticket.
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/v1/tasks/12/events/ticket')
+    expect(openedUrl).toBe('/api/v1/tasks/12/events?ticket=ticket-abc')
+    expect(openedUrl).not.toContain('tok-123')
 
     // A bare onmessage would see none of these — they are named events.
     expect(Object.keys(listeners).sort()).toEqual(['done', 'log', 'state'])
@@ -244,7 +253,13 @@ describe('task event stream', () => {
     source.close()
   })
 
-  it('drops a malformed frame instead of tearing down the stream', () => {
+  it('drops a malformed frame instead of tearing down the stream', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (): Promise<Response> =>
+        jsonResponse(200, { ticket: 'ticket-abc', expires_in: 60 }),
+      ),
+    )
     const listeners: Record<string, (event: MessageEvent<string>) => void> = {}
     class FakeEventSource {
       readyState = 1
@@ -262,6 +277,7 @@ describe('task event stream', () => {
     let calls = 0
     const source = new TaskEventSource(1, { onLog: () => (calls += 1) })
     source.open()
+    await vi.waitFor(() => expect(listeners.log).toBeDefined())
 
     listeners.log!(new MessageEvent('log', { data: 'not json at all' }))
     expect(calls).toBe(0)

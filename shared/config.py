@@ -101,7 +101,13 @@ class Settings(BaseSettings):
     healthcheck_timeout: int = Field(default=30, ge=1, le=600)
 
     # -- allowlists ------------------------------------------------------
+    #: Hosts artifact fetching may contact (exact, or ``*.suffix``).
+    #: Enforced in ``shared.actions.builtin.check_artifact_url`` on the API
+    #: and every worker, including every redirect hop. Required in
+    #: production: an empty list refuses artifact fetches there.
     artifact_allowed_hosts: str = ""
+    #: CIDRs a health-check target IP literal may fall in when it is not a
+    #: public address. Loopback only by default; widen for LAN health URLs.
     healthcheck_allowed_cidrs: str = "127.0.0.0/8"
 
     #: Remote path prefixes a template is allowed to **write** to. Empty means
@@ -146,6 +152,28 @@ class Settings(BaseSettings):
         for part in v.split(","):
             if part.strip():
                 _normalise_write_prefix(part)
+        return v
+
+    @field_validator("artifact_allowed_hosts")
+    @classmethod
+    def _check_artifact_hosts(cls, v: str) -> str:
+        """Host entries only — a URL or path here would never match and the
+        operator would believe a host is allowlisted when it is not."""
+        import re as _re
+
+        for part in v.split(","):
+            entry = part.strip().lower()
+            if not entry:
+                continue
+            host = entry[2:] if entry.startswith("*.") else entry.lstrip(".")
+            if not _re.fullmatch(
+                r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*",
+                host,
+            ):
+                raise ValueError(
+                    f"artifact allowed host {entry!r} must be a hostname, IP, "
+                    "or *.suffix — no scheme, port, or path"
+                )
         return v
 
     @field_validator("ops_operate_critical_allowlist")

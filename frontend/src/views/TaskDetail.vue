@@ -233,8 +233,8 @@ function openStream(): void {
       })
     },
     onError: () => {
-      // EventSource retries on its own. If the task is already terminal there
-      // is nothing left to watch, so stop rather than spin.
+      // The stream reconnects with a fresh ticket on its own. If the task
+      // is already terminal there is nothing left to watch, so stop.
       if (task.value !== null && isTerminal(task.value.status)) {
         stream.value?.close()
         stream.value = null

@@ -563,6 +563,7 @@ S2 新增的并发与恢复测试（都在真 MySQL 上跑）：
 
 - SSE 事件流用 `?token=` 传访问令牌（`EventSource` 设不了请求头）。端点只读，且单独校验
   `task.read`。若反代能透传 `Authorization`，应改成走头。
+  （已取代：现走 60 秒单次 ticket，见 docs/security-model.md「前端」。）
 - `server.check` 目前是唯一的任务类型。模板与发布（S3/S4）接入后才会出现多步骤计划。
 - 取消只停后续步骤，不回滚；回滚任务在 S4。
 

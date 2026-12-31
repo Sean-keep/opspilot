@@ -5,11 +5,26 @@
 #
 #   sudo ./scripts/deploy-ubuntu.sh
 #
-# Re-running is the upgrade path: code is re-synced, dependencies refreshed,
-# migrations applied, services restarted. Data is never wiped; an existing
-# database with tables is backed up (mysqldump) before anything changes, and
-# an existing env file is never overwritten — only missing keys are appended,
-# and only empty secret values are filled with freshly generated ones.
+# Re-running is the upgrade path, ordered so a failure cannot strand a
+# half-upgraded install:
+#   1. an existing database with tables is backed up (mysqldump, verified,
+#      rotated) BEFORE code is touched or services are stopped;
+#   2. new code is synced to a staging directory and built there (frontend
+#      build, syntax check, dependency install on upgrades) while the old
+#      version keeps serving;
+#   3. only then are services stopped and the staged tree swapped in; if
+#      anything after the swap fails, the previous code snapshot is
+#      restored and services restarted (schema migrations are NOT
+#      auto-reverted — the pre-upgrade backup path is printed).
+# Data is never wiped and an existing env file is never overwritten — only
+# missing keys are appended, and only empty secret values are filled. A
+# missing master key on an existing install is an error, never silently
+# regenerated (that would orphan every stored credential); set
+# ALLOW_GENERATE_MASTER_KEY=1 only if the old key is truly disposable.
+# Deployment shape (BIND_ADDR / HTTP_PORT / API_PORT / EXTERNAL_DB) is
+# persisted next to the env file (deploy-state.env) after a successful run
+# and reused on re-runs, so forgetting an override cannot silently change
+# the exposure or database mode. Explicit environment still wins.
 #
 # Database modes:
 #   * Local (default): installs MySQL 8 via apt if absent, creates the
@@ -27,24 +42,54 @@
 # BRANCH SRC_DIR ENV_FILE MASTER_KEY_FILE WEB_ROOT APP_USER EXTERNAL_DB
 # FORCE_NO_SYSTEMD SKIP_FRONTEND SKIP_NGINX OPSPILOT_BOOTSTRAP_PASSWORD
 # OPSPILOT_DB_HOST OPSPILOT_DB_PORT OPSPILOT_DB_NAME OPSPILOT_DB_USER
-# OPSPILOT_DB_PASSWORD PIP_INDEX_URL NPM_CONFIG_REGISTRY
+# OPSPILOT_DB_PASSWORD PIP_INDEX_URL NPM_CONFIG_REGISTRY BACKUP_KEEP
+# ALLOW_GENERATE_MASTER_KEY ALLOW_SKIP_BACKUP DEPLOY_STATE_FILE
 set -euo pipefail
-
-INSTALL_DIR="${INSTALL_DIR:-/opt/opspilot}"
-HTTP_PORT="${HTTP_PORT:-8088}"
-API_PORT="${API_PORT:-8080}"
-BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
-REPO_URL="${REPO_URL:-https://github.com/Sean-keep/opspilot.git}"
-BRANCH="${BRANCH:-master}"
-ENV_FILE="${ENV_FILE:-/etc/opspilot/opspilot.env}"
-MASTER_KEY_FILE="${MASTER_KEY_FILE:-/etc/opspilot/master.key}"
-WEB_ROOT="${WEB_ROOT:-/var/www/opspilot}"
-APP_USER="${APP_USER:-opspilot}"
-LOG_DIR="${LOG_DIR:-/var/log/opspilot}"
 
 log()  { printf '[deploy] %s\n' "$*"; }
 warn() { printf '[deploy] WARNING: %s\n' "$*" >&2; }
 fail() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# Read one key from an env-style file without evaluating it.
+env_get() {
+  local key="$1" file="$2" line
+  [[ -f "$file" ]] || return 0
+  line="$(grep -E "^${key}=" "$file" | tail -n 1 || true)"
+  [[ -n "$line" ]] || return 0
+  printf '%s' "${line#*=}"
+}
+
+INSTALL_DIR="${INSTALL_DIR:-/opt/opspilot}"
+ENV_FILE="${ENV_FILE:-/etc/opspilot/opspilot.env}"
+# Shape persisted by the last successful run; explicit environment wins,
+# then the persisted shape, then defaults. Without this, re-running the
+# script without the original overrides silently reverted BIND_ADDR /
+# HTTP_PORT / EXTERNAL_DB to defaults (or, worse, kept a widened bind while
+# the summary claimed loopback-only).
+DEPLOY_STATE_FILE="${DEPLOY_STATE_FILE:-$(dirname "$ENV_FILE")/deploy-state.env}"
+shape_get() { # explicit-env-value state-key default
+  if [[ -n "$1" ]]; then printf '%s' "$1";
+  else
+    local saved; saved="$(env_get "$2" "$DEPLOY_STATE_FILE")"
+    printf '%s' "${saved:-$3}"
+  fi
+}
+HTTP_PORT="$(shape_get "${HTTP_PORT:-}" HTTP_PORT 8088)"
+API_PORT="$(shape_get "${API_PORT:-}" API_PORT 8080)"
+BIND_ADDR="$(shape_get "${BIND_ADDR:-}" BIND_ADDR 127.0.0.1)"
+EXTERNAL_DB="$(shape_get "${EXTERNAL_DB:-}" EXTERNAL_DB "")"
+REPO_URL="${REPO_URL:-https://github.com/Sean-keep/opspilot.git}"
+BRANCH="${BRANCH:-master}"
+MASTER_KEY_FILE="${MASTER_KEY_FILE:-/etc/opspilot/master.key}"
+WEB_ROOT="${WEB_ROOT:-/var/www/opspilot}"
+APP_USER="${APP_USER:-opspilot}"
+LOG_DIR="${LOG_DIR:-/var/log/opspilot}"
+BACKUP_KEEP="${BACKUP_KEEP:-7}"
+EXISTING_INSTALL=0
+[[ -f "${INSTALL_DIR}/pyproject.toml" ]] && EXISTING_INSTALL=1
+if [[ "$BIND_ADDR" != "127.0.0.1" && "$BIND_ADDR" != "::1" ]]; then
+  warn "BIND_ADDR=${BIND_ADDR}: the frontend/API entry will be reachable beyond loopback. This is a control plane for your servers — put TLS + access control in front, or re-run with BIND_ADDR=127.0.0.1."
+fi
 
 [[ "$(id -u)" -eq 0 ]] || fail "run as root (sudo ./scripts/deploy-ubuntu.sh)"
 
@@ -66,15 +111,6 @@ if [[ -r /etc/os-release ]]; then
   esac
 fi
 
-# Read one key from the existing env file without evaluating it.
-env_get() {
-  local key="$1" file="$2" line
-  [[ -f "$file" ]] || return 0
-  line="$(grep -E "^${key}=" "$file" | tail -n 1 || true)"
-  [[ -n "$line" ]] || return 0
-  printf '%s' "${line#*=}"
-}
-
 # Effective DB settings: explicit environment wins, then the existing env
 # file (never rewritten), then defaults. External = non-loopback host.
 DB_HOST="${OPSPILOT_DB_HOST:-$(env_get OPSPILOT_DB_HOST "$ENV_FILE")}"
@@ -87,17 +123,145 @@ DB_USER="${OPSPILOT_DB_USER:-$(env_get OPSPILOT_DB_USER "$ENV_FILE")}"
 DB_USER="${DB_USER:-opspilot}"
 DB_PASSWORD="${OPSPILOT_DB_PASSWORD:-$(env_get OPSPILOT_DB_PASSWORD "$ENV_FILE")}"
 
+[[ "$DB_NAME" =~ ^[A-Za-z0-9_]+$ ]] || fail "OPSPILOT_DB_NAME '${DB_NAME}' is not a plain identifier"
 EXTERNAL=0
 case "$DB_HOST" in
   127.0.0.1|localhost|::1) ;;
   *) EXTERNAL=1 ;;
 esac
-[[ -n "${EXTERNAL_DB:-}" ]] && EXTERNAL=1
+[[ "${EXTERNAL_DB:-}" == "1" ]] && EXTERNAL=1
 if [[ $EXTERNAL -eq 1 ]]; then
   log "database: external MySQL at ${DB_HOST}:${DB_PORT}/${DB_NAME} (user ${DB_USER})"
   [[ -n "$DB_PASSWORD" ]] || fail "external database: set OPSPILOT_DB_PASSWORD (or pre-fill ${ENV_FILE}); refusing to invent credentials for a database we do not own"
 else
   log "database: local MySQL (127.0.0.1:${DB_PORT}/${DB_NAME})"
+fi
+
+# ---------------------------------------------------------------------------
+# Master-key guard: never silently regenerate on an existing install.
+# A fresh key makes every stored credential undecryptable; the old script
+# generated one whenever the file was missing, so deleting master.key and
+# re-running destroyed the credential store without a word.
+# ---------------------------------------------------------------------------
+guard_master_key() {
+  local inline mfile evidence=0
+  inline="$(env_get OPSPILOT_MASTER_KEY "$ENV_FILE")"
+  mfile="$(env_get OPSPILOT_MASTER_KEY_FILE "$ENV_FILE")"
+  mfile="${mfile:-$MASTER_KEY_FILE}"
+  [[ -n "$inline" || -s "$mfile" ]] && return 0
+  [[ $EXISTING_INSTALL -eq 1 ]] && evidence=1
+  [[ -n "$(env_get OPSPILOT_SECRET_KEY "$ENV_FILE")" ]] && evidence=1
+  [[ -n "$(env_get OPSPILOT_DB_PASSWORD "$ENV_FILE")" ]] && evidence=1
+  if compgen -G "${INSTALL_DIR}/backups/*.sql.gz" >/dev/null 2>&1; then evidence=1; fi
+  if [[ $evidence -eq 1 && -z "${ALLOW_GENERATE_MASTER_KEY:-}" ]]; then
+    fail "master key missing (${mfile} absent/empty, no OPSPILOT_MASTER_KEY) but an existing install was found. Refusing to generate a new key: it would make all stored credentials undecryptable. Restore the original key file, or re-run with ALLOW_GENERATE_MASTER_KEY=1 only if those credentials are disposable."
+  fi
+  if [[ $evidence -eq 1 ]]; then
+    warn "ALLOW_GENERATE_MASTER_KEY set: generating a NEW master key; previously stored credentials will be undecryptable."
+  fi
+}
+guard_master_key
+
+# ---------------------------------------------------------------------------
+# Backup first: before packages, code sync, or stopping anything.
+# ---------------------------------------------------------------------------
+BACKUP_FILE=""
+db_table_count() {
+  # Prefer the mysql CLI (works before the venv exists); fall back to the
+  # app venv's pymysql. Prints -1 when the database cannot be probed.
+  if command -v mysql >/dev/null 2>&1; then
+    local out
+    out="$(MYSQL_PWD="$DB_PASSWORD" mysql -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" \
+      -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${DB_NAME}'" \
+      2>/dev/null || true)"
+    if [[ "$out" =~ ^[0-9]+$ ]]; then printf '%s' "$out"; return 0; fi
+  fi
+  if [[ -x "${INSTALL_DIR}/.venv/bin/python" ]]; then
+    DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_NAME="$DB_NAME" \
+    DB_USER="$DB_USER" DB_PASSWORD="$DB_PASSWORD" \
+    "${INSTALL_DIR}/.venv/bin/python" - <<'PYEOF' 2>/dev/null || printf '%s' "-1"
+import os, pymysql
+try:
+    conn = pymysql.connect(host=os.environ["DB_HOST"], port=int(os.environ["DB_PORT"]),
+                           user=os.environ["DB_USER"], password=os.environ["DB_PASSWORD"],
+                           connect_timeout=5)
+except Exception:
+    print("-1"); raise SystemExit
+with conn.cursor() as cur:
+    cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=%s",
+                (os.environ["DB_NAME"],))
+    print(cur.fetchone()[0])
+PYEOF
+    return 0
+  fi
+  printf '%s' "-1"
+}
+
+backup_database() {
+  # Idempotent per run: the early call covers upgrades; the later call
+  # covers a fresh code tree pointed at a pre-populated database.
+  [[ -n "$BACKUP_FILE" ]] && return 0
+  local tables
+  tables="$(db_table_count || echo -1)"
+  if [[ "$tables" == "-1" ]]; then
+    if [[ $EXTERNAL -eq 0 ]] && ! command -v mysqld >/dev/null 2>&1; then
+      log "no local MySQL server yet; nothing to back up"
+      return 0
+    fi
+    if [[ -n "${ALLOW_SKIP_BACKUP:-}" ]]; then
+      warn "ALLOW_SKIP_BACKUP set: cannot probe ${DB_HOST}:${DB_PORT}/${DB_NAME}; continuing WITHOUT a pre-upgrade backup."
+      return 0
+    fi
+    fail "cannot probe database ${DB_HOST}:${DB_PORT}/${DB_NAME} as ${DB_USER} to back it up before upgrading; fix connectivity/credentials (or ALLOW_SKIP_BACKUP=1 to proceed without a backup) and re-run. Nothing has been changed yet."
+  fi
+  if [[ "$tables" -eq 0 ]]; then
+    log "database ${DB_NAME} has no tables yet; nothing to back up"
+    return 0
+  fi
+  command -v mysqldump >/dev/null 2>&1 || fail "database ${DB_NAME} already has ${tables} tables but mysqldump is unavailable; install mysql-client (or back up manually) and re-run — refusing to upgrade without a backup"
+  mkdir -p "${INSTALL_DIR}/backups"
+  BACKUP_FILE="${INSTALL_DIR}/backups/${DB_NAME}-$(date +%Y%m%d%H%M%S).sql.gz"
+  log "backing up existing database (${tables} tables) -> ${BACKUP_FILE}"
+  local tmp="${BACKUP_FILE}.tmp-$$"
+  if ! MYSQL_PWD="$DB_PASSWORD" mysqldump -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" \
+      --single-transaction --routines --triggers "$DB_NAME" | gzip > "$tmp"; then
+    rm -f "$tmp"; BACKUP_FILE=""
+    fail "database backup failed; aborting before any change"
+  fi
+  if ! gzip -t "$tmp" 2>/dev/null; then
+    rm -f "$tmp"; BACKUP_FILE=""
+    fail "database backup did not verify (gzip -t); aborting before any change"
+  fi
+  chmod 600 "$tmp"
+  mv "$tmp" "$BACKUP_FILE"
+  log "backup done and verified: $(du -h "$BACKUP_FILE" | cut -f1)"
+  # Rotation: keep the newest BACKUP_KEEP dumps for this database.
+  local old
+  ls -t "${INSTALL_DIR}/backups/${DB_NAME}-"*.sql.gz 2>/dev/null \
+    | tail -n "+$((BACKUP_KEEP + 1))" | while IFS= read -r old; do
+        log "rotating out old backup ${old}"
+        rm -f "$old"
+      done || true
+}
+
+if [[ $EXISTING_INSTALL -eq 1 ]]; then
+  # A local MySQL that is merely stopped (reboot, maintenance) should not
+  # make the backup probe fail the whole upgrade: start it the same way
+  # the database phase below would, then probe.
+  if [[ $EXTERNAL -eq 0 ]] && command -v mysqld >/dev/null 2>&1 \
+      && ! mysqladmin ping --silent >/dev/null 2>&1; then
+    if [[ $HAS_SYSTEMD -eq 1 ]]; then
+      systemctl enable --now mysql >/dev/null 2>&1 || true
+    else
+      mkdir -p /var/run/mysqld && chown mysql:mysql /var/run/mysqld 2>/dev/null || true
+      (mysqld_safe --user=mysql >/dev/null 2>&1 &)
+    fi
+    for _ in $(seq 1 60); do
+      mysqladmin ping --silent >/dev/null 2>&1 && break
+      sleep 1
+    done
+  fi
+  backup_database
 fi
 
 # ---------------------------------------------------------------------------
@@ -168,7 +332,10 @@ if [[ -z "${SKIP_FRONTEND:-}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Source sync (upgrade = re-run; never touches .venv / backups / data / env)
+# Stage the new code, build it there, swap only when it is known-good.
+# The old flow synced over the live tree, stopped services, then built —
+# so downtime covered the whole build and a build failure left new code
+# under old services with no way back.
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_DIR="${SRC_DIR:-}"
@@ -178,49 +345,14 @@ fi
 
 mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/backups" "$INSTALL_DIR/data" "$LOG_DIR" "$(dirname "$ENV_FILE")" "$(dirname "$MASTER_KEY_FILE")"
 
-if [[ -n "$SRC_DIR" && "$SRC_DIR" != "$INSTALL_DIR" ]]; then
-  log "syncing code ${SRC_DIR} -> ${INSTALL_DIR}"
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete \
-      --exclude '.git/' --exclude '.venv/' --exclude 'backups/' --exclude 'data/' \
-      --exclude '.env' --exclude 'frontend/node_modules/' --exclude 'frontend/dist/' \
-      --exclude '__pycache__/' --exclude '*.egg-info/' \
-      "${SRC_DIR}/" "${INSTALL_DIR}/"
-  else
-    (cd "$SRC_DIR" && tar cf - \
-      --exclude='./.git' --exclude='./.venv' --exclude='./backups' --exclude='./data' \
-      --exclude='./.env' --exclude='./frontend/node_modules' --exclude='./frontend/dist' \
-      --exclude='__pycache__' .) | (cd "$INSTALL_DIR" && tar xf -)
-  fi
-elif [[ -z "$SRC_DIR" ]]; then
-  if [[ -d "${INSTALL_DIR}/.git" ]]; then
-    log "updating checkout in ${INSTALL_DIR} (branch ${BRANCH})"
-    git -C "$INSTALL_DIR" fetch origin "$BRANCH"
-    git -C "$INSTALL_DIR" checkout "$BRANCH"
-    git -C "$INSTALL_DIR" pull --ff-only origin "$BRANCH"
-  elif [[ -f "${INSTALL_DIR}/pyproject.toml" ]]; then
-    log "code already in ${INSTALL_DIR}, leaving it as-is"
-  else
-    command -v git >/dev/null 2>&1 || apt_install git
-    log "cloning ${REPO_URL} (${BRANCH}) -> ${INSTALL_DIR}"
-    git clone --branch "$BRANCH" "$REPO_URL" "${INSTALL_DIR}.clone-tmp"
-    rsync -a "${INSTALL_DIR}.clone-tmp/" "${INSTALL_DIR}/"
-    rm -rf "${INSTALL_DIR}.clone-tmp"
-  fi
-else
-  log "running from ${INSTALL_DIR} itself, no sync needed"
-fi
-[[ -f "${INSTALL_DIR}/pyproject.toml" ]] || fail "no pyproject.toml in ${INSTALL_DIR} after sync"
+STAGE_DIR="${INSTALL_DIR}.staging.$$"
+ROLLBACK_DIR="${INSTALL_DIR}.rollback.$$"
+SWAPPED=0
+DEPLOY_OK=0
+GIT_MODE=0
+rm -rf "$STAGE_DIR" "$ROLLBACK_DIR"
+mkdir -p "$STAGE_DIR"
 
-# Service user (also used by the no-systemd fallback via runuser).
-if ! id "$APP_USER" >/dev/null 2>&1; then
-  useradd --system --home "$INSTALL_DIR" --shell /usr/sbin/nologin "$APP_USER" \
-    || fail "could not create system user ${APP_USER}"
-fi
-
-# ---------------------------------------------------------------------------
-# Stop running services before changing code/schema under them
-# ---------------------------------------------------------------------------
 stop_services() {
   if [[ $HAS_SYSTEMD -eq 1 ]]; then
     systemctl stop opspilot-api opspilot-worker 2>/dev/null || true
@@ -238,10 +370,176 @@ stop_services() {
     fi
   done
 }
+
+start_direct_services() {
+  mkdir -p "${INSTALL_DIR}/data"
+  chown -R "$APP_USER:$APP_USER" "${INSTALL_DIR}/data" 2>/dev/null || true
+  (
+    cd "$INSTALL_DIR"
+    nohup "$RUNUSER_BIN" -u "$APP_USER" -p -- env PATH="${INSTALL_DIR}/.venv/bin:/usr/local/bin:/usr/bin:/bin" "${INSTALL_DIR}/.venv/bin/python" -m uvicorn backend.app.main:app \
+      --host 127.0.0.1 --port "$API_PORT" --no-access-log \
+      >>"${INSTALL_DIR}/data/api.log" 2>&1 < /dev/null &
+    echo $! > "${INSTALL_DIR}/data/api.pid"
+    nohup "$RUNUSER_BIN" -u "$APP_USER" -p -- env PATH="${INSTALL_DIR}/.venv/bin:/usr/local/bin:/usr/bin:/bin" "${INSTALL_DIR}/.venv/bin/python" -m worker.main \
+      >>"${INSTALL_DIR}/data/worker.log" 2>&1 < /dev/null &
+    echo $! > "${INSTALL_DIR}/data/worker.pid"
+  )
+}
+
+restart_services_best_effort() {
+  if [[ $HAS_SYSTEMD -eq 1 ]]; then
+    systemctl restart opspilot-api opspilot-worker 2>/dev/null
+  else
+    stop_services
+    start_direct_services
+  fi
+}
+
+deploy_exit_trap() {
+  local rc=$?
+  if [[ $rc -ne 0 && $SWAPPED -eq 1 && -d "${ROLLBACK_DIR}/code" ]]; then
+    warn "deploy failed after the code swap; restoring the previous code snapshot"
+    stop_services
+    if rsync -a --delete \
+        --exclude '.venv/' --exclude 'backups/' --exclude 'data/' --exclude '.git/' \
+        "${ROLLBACK_DIR}/code/" "${INSTALL_DIR}/"; then
+      # Dependencies may already have been refreshed in the venv; reinstall
+      # from the restored tree so code and deps agree again.
+      "${INSTALL_DIR}/.venv/bin/pip" install -q -e "$INSTALL_DIR" 2>/dev/null \
+        || warn "dependency reinstall after rollback failed; run: ${INSTALL_DIR}/.venv/bin/pip install -e ${INSTALL_DIR}"
+      if [[ -d "${ROLLBACK_DIR}/webroot" ]]; then
+        rsync -a --delete "${ROLLBACK_DIR}/webroot/" "${WEB_ROOT}/" 2>/dev/null || true
+      fi
+      if [[ -f "${ROLLBACK_DIR}/nginx.conf" && -n "${NGINX_CONF:-}" ]]; then
+        cp -a "${ROLLBACK_DIR}/nginx.conf" "$NGINX_CONF" 2>/dev/null || true
+        nginx -t >/dev/null 2>&1 && { nginx -s reload 2>/dev/null || true; }
+      fi
+      if restart_services_best_effort; then
+        warn "previous version restored and restarted. Database backup from before the upgrade: ${BACKUP_FILE:-none taken}. Schema migrations are NOT auto-reverted — if a migration ran, restore that backup or roll forward manually."
+      else
+        warn "code restored but services did not restart; check systemctl status opspilot-api opspilot-worker (or ${INSTALL_DIR}/data/*.log). Pre-upgrade DB backup: ${BACKUP_FILE:-none}"
+      fi
+    else
+      warn "rollback rsync failed; previous code snapshot kept at ${ROLLBACK_DIR}/code — restore it manually. Pre-upgrade DB backup: ${BACKUP_FILE:-none}"
+    fi
+  elif [[ $rc -ne 0 && $SWAPPED -eq 0 ]]; then
+    log "deploy failed before the code swap; the running install was not touched."
+  elif [[ $rc -ne 0 ]]; then
+    warn "deploy failed during a first install (no previous version to restore); fix the cause and re-run — the script is idempotent."
+  fi
+  rm -rf "$STAGE_DIR"
+  if [[ $DEPLOY_OK -eq 1 ]]; then
+    rm -rf "$ROLLBACK_DIR"
+  elif [[ -d "$ROLLBACK_DIR" ]]; then
+    log "rollback snapshot kept at ${ROLLBACK_DIR} for inspection"
+  fi
+  exit "$rc"
+}
+trap deploy_exit_trap EXIT
+RUNUSER_BIN="$(command -v runuser || true)"
+
+sync_tree() { # src dst — code only, never venv/backups/data/env
+  local src="$1" dst="$2"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete \
+      --exclude '.git/' --exclude '.venv/' --exclude 'backups/' --exclude 'data/' \
+      --exclude '.env' --exclude 'frontend/node_modules/' --exclude 'frontend/dist/' \
+      --exclude '__pycache__/' --exclude '*.egg-info/' \
+      "${src}/" "${dst}/"
+  else
+    (cd "$src" && tar cf - \
+      --exclude='./.git' --exclude='./.venv' --exclude='./backups' --exclude='./data' \
+      --exclude='./.env' --exclude='./frontend/node_modules' --exclude='./frontend/dist' \
+      --exclude='__pycache__' .) | (cd "$dst" && tar xf -)
+  fi
+}
+
+if [[ -n "$SRC_DIR" ]]; then
+  log "syncing code ${SRC_DIR} -> staging ${STAGE_DIR}"
+  sync_tree "$SRC_DIR" "$STAGE_DIR"
+elif [[ -d "${INSTALL_DIR}/.git" ]]; then
+  GIT_MODE=1
+  log "fetching ${BRANCH} into staging (live tree untouched until swap)"
+  git -C "$INSTALL_DIR" fetch origin "$BRANCH"
+  git -C "$INSTALL_DIR" archive "origin/${BRANCH}" | tar -x -C "$STAGE_DIR"
+elif [[ $EXISTING_INSTALL -eq 1 ]]; then
+  log "no source given and ${INSTALL_DIR} has no .git; staging the current tree as-is"
+  sync_tree "$INSTALL_DIR" "$STAGE_DIR"
+else
+  command -v git >/dev/null 2>&1 || apt_install git
+  log "cloning ${REPO_URL} (${BRANCH}) -> staging"
+  git clone --branch "$BRANCH" "$REPO_URL" "${STAGE_DIR}.clone"
+  sync_tree "${STAGE_DIR}.clone" "$STAGE_DIR"
+  rm -rf "${STAGE_DIR}.clone"
+fi
+[[ -f "${STAGE_DIR}/pyproject.toml" ]] || fail "no pyproject.toml in staged tree; aborting before any change to ${INSTALL_DIR}"
+
+# Service user (also used by the no-systemd fallback via runuser).
+if ! id "$APP_USER" >/dev/null 2>&1; then
+  useradd --system --home "$INSTALL_DIR" --shell /usr/sbin/nologin "$APP_USER" \
+    || fail "could not create system user ${APP_USER}"
+fi
+
+# Build/validate in staging while the old version keeps serving.
+log "syntax-checking staged code"
+"$PYTHON_BIN" -m compileall -q "${STAGE_DIR}/backend" "${STAGE_DIR}/shared" \
+  "${STAGE_DIR}/worker" "${STAGE_DIR}/scripts" \
+  || fail "staged code does not compile; aborting before any change to ${INSTALL_DIR}"
+
+if [[ $EXISTING_INSTALL -eq 1 && -z "${SKIP_DEP_CHECK:-}" ]]; then
+  log "validating Python dependencies in staging (throwaway venv)"
+  "$PYTHON_BIN" -m venv "${STAGE_DIR}/.venv" \
+    && "${STAGE_DIR}/.venv/bin/pip" install -q --upgrade pip \
+    && "${STAGE_DIR}/.venv/bin/pip" install -q -e "$STAGE_DIR" \
+    || fail "dependency install failed in staging; aborting before any change to ${INSTALL_DIR}"
+  rm -rf "${STAGE_DIR}/.venv"
+fi
+
+if [[ -z "${SKIP_FRONTEND:-}" ]]; then
+  log "building frontend in staging"
+  (cd "${STAGE_DIR}/frontend" && npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null) \
+    || fail "frontend build failed in staging; aborting before any change to ${INSTALL_DIR}"
+  [[ -f "${STAGE_DIR}/frontend/dist/index.html" ]] || fail "frontend build produced no dist/index.html"
+else
+  warn "SKIP_FRONTEND set: frontend not built"
+fi
+
+# Snapshot the current code (and nginx config) for rollback, then swap.
+if [[ $EXISTING_INSTALL -eq 1 ]]; then
+  log "snapshotting current code for rollback -> ${ROLLBACK_DIR}"
+  mkdir -p "${ROLLBACK_DIR}/code"
+  sync_tree "$INSTALL_DIR" "${ROLLBACK_DIR}/code"
+  if [[ -f "${WEB_ROOT}/index.html" ]]; then
+    mkdir -p "${ROLLBACK_DIR}/webroot"
+    cp -a "${WEB_ROOT}/." "${ROLLBACK_DIR}/webroot/"
+  fi
+  for conf in /etc/nginx/sites-available/opspilot /etc/nginx/conf.d/opspilot.conf; do
+    if [[ -f "$conf" ]]; then cp -a "$conf" "${ROLLBACK_DIR}/nginx.conf"; break; fi
+  done
+fi
+
+log "stopping services and swapping staged code into ${INSTALL_DIR}"
 stop_services
+sync_tree "$STAGE_DIR" "$INSTALL_DIR"
+# sync_tree excludes frontend/dist; carry the freshly built one across.
+if [[ -z "${SKIP_FRONTEND:-}" && -d "${STAGE_DIR}/frontend/dist" ]]; then
+  mkdir -p "${INSTALL_DIR}/frontend/dist"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a --delete "${STAGE_DIR}/frontend/dist/" "${INSTALL_DIR}/frontend/dist/"
+  else
+    cp -a "${STAGE_DIR}/frontend/dist/." "${INSTALL_DIR}/frontend/dist/"
+  fi
+fi
+SWAPPED=1
+[[ -f "${INSTALL_DIR}/pyproject.toml" ]] || fail "no pyproject.toml in ${INSTALL_DIR} after swap"
+if [[ $GIT_MODE -eq 1 ]]; then
+  # The tree now matches origin/${BRANCH}; move HEAD/index to match so the
+  # checkout does not look dirty. --mixed touches only the index.
+  git -C "$INSTALL_DIR" reset --mixed -q "origin/${BRANCH}" 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------------------
-# Python venv + dependencies
+# Python venv + dependencies (downtime starts here, after the build)
 # ---------------------------------------------------------------------------
 if [[ ! -x "${INSTALL_DIR}/.venv/bin/python" ]]; then
   log "creating venv"
@@ -252,12 +550,9 @@ log "installing Python dependencies"
 "${INSTALL_DIR}/.venv/bin/pip" install -q -e "$INSTALL_DIR"
 
 # ---------------------------------------------------------------------------
-# Frontend build -> WEB_ROOT
+# Frontend -> WEB_ROOT (already built in staging)
 # ---------------------------------------------------------------------------
 if [[ -z "${SKIP_FRONTEND:-}" ]]; then
-  log "building frontend"
-  (cd "${INSTALL_DIR}/frontend" && npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null)
-  [[ -f "${INSTALL_DIR}/frontend/dist/index.html" ]] || fail "frontend build produced no dist/index.html"
   mkdir -p "$WEB_ROOT"
   if command -v rsync >/dev/null 2>&1; then
     rsync -a --delete "${INSTALL_DIR}/frontend/dist/" "${WEB_ROOT}/"
@@ -269,9 +564,8 @@ if [[ -z "${SKIP_FRONTEND:-}" ]]; then
   chmod a+x "$(dirname "$WEB_ROOT")" 2>/dev/null || true
   chmod -R a+rX "$WEB_ROOT"
   log "frontend -> ${WEB_ROOT}"
-else
-  warn "SKIP_FRONTEND set: frontend not built"
 fi
+
 
 # ---------------------------------------------------------------------------
 # Env file + secrets: create if absent, append missing keys, fill only
@@ -418,40 +712,16 @@ if [[ $EXTERNAL -eq 0 ]]; then
   log "local MySQL up: $(mysql_root -N -e 'SELECT VERSION()' 2>/dev/null || echo unknown)"
 fi
 
-# Table count via the app venv (works for local and external alike).
-db_table_count() {
-  DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_NAME="$DB_NAME" \
-  DB_USER="$DB_USER" DB_PASSWORD="$DB_PASSWORD" \
-  "${INSTALL_DIR}/.venv/bin/python" - <<'PY' 2>/dev/null
-import os, pymysql
-try:
-    conn = pymysql.connect(host=os.environ["DB_HOST"], port=int(os.environ["DB_PORT"]),
-                           user=os.environ["DB_USER"], password=os.environ["DB_PASSWORD"],
-                           connect_timeout=5)
-except Exception:
-    print("-1"); raise SystemExit
-with conn.cursor() as cur:
-    cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=%s",
-                (os.environ["DB_NAME"],))
-    print(cur.fetchone()[0])
-PY
-}
-
+# Upgrades already backed up before touching anything (backup_database at
+# the top). This second check covers a fresh code tree pointed at a
+# pre-populated database. A failed probe here is not fatal for local
+# installs: the app DB user may simply not exist yet.
 TABLES="$(db_table_count || echo -1)"
 if [[ "$TABLES" == "-1" && $EXTERNAL -eq 1 ]]; then
   fail "cannot connect to external MySQL ${DB_HOST}:${DB_PORT} as ${DB_USER} — check host/port, account, password and source-IP whitelist, then re-run"
 fi
 if [[ "$TABLES" =~ ^[0-9]+$ && "$TABLES" -gt 0 ]]; then
-  if command -v mysqldump >/dev/null 2>&1; then
-    BACKUP_FILE="${INSTALL_DIR}/backups/${DB_NAME}-$(date +%Y%m%d%H%M%S).sql.gz"
-    log "backing up existing database (${TABLES} tables) -> ${BACKUP_FILE}"
-    MYSQL_PWD="$DB_PASSWORD" mysqldump -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" \
-      --single-transaction --routines --triggers "$DB_NAME" | gzip > "$BACKUP_FILE" \
-      || fail "database backup failed; aborting before any change"
-    log "backup done: $(du -h "$BACKUP_FILE" | cut -f1)"
-  else
-    fail "database ${DB_NAME} already has ${TABLES} tables but mysqldump is unavailable; install mysql-client (or back up manually) and re-run — refusing to upgrade without a backup"
-  fi
+  backup_database
 fi
 
 if [[ $EXTERNAL -eq 0 ]]; then
@@ -548,9 +818,15 @@ if [[ -z "${SKIP_NGINX:-}" && -f "${WEB_ROOT}/index.html" ]]; then
       NGINX_CONF="/etc/nginx/conf.d/opspilot.conf"
     fi
     cat > "$NGINX_CONF" <<EOF
+# Access log without the query string: SSE stream URLs carry a ticket and
+# must not be recorded verbatim.
+log_format opspilot_no_query '\$remote_addr - \$remote_user [\$time_local] '
+                             '"\$request_method \$uri \$server_protocol" '
+                             '\$status \$body_bytes_sent';
 server {
     listen ${BIND_ADDR}:${HTTP_PORT};
     server_name _;
+    access_log /var/log/nginx/opspilot.access.log opspilot_no_query;
     root ${WEB_ROOT};
     index index.html;
     location = /index.html { add_header Cache-Control "no-store"; }
@@ -647,7 +923,7 @@ EOF
 
 if [[ $HAS_SYSTEMD -eq 1 ]]; then
   write_unit opspilot-api "OpsPilot API (FastAPI control plane)" \
-    "${INSTALL_DIR}/.venv/bin/python -m uvicorn backend.app.main:app --host \${OPSPILOT_API_HOST} --port \${OPSPILOT_API_PORT}"
+    "${INSTALL_DIR}/.venv/bin/python -m uvicorn backend.app.main:app --host \${OPSPILOT_API_HOST} --port \${OPSPILOT_API_PORT} --no-access-log"
   write_unit opspilot-worker "OpsPilot Worker (task executor)" \
     "${INSTALL_DIR}/.venv/bin/python -m worker.main"
   systemctl daemon-reload
@@ -656,18 +932,7 @@ if [[ $HAS_SYSTEMD -eq 1 ]]; then
   log "systemd services restarted: opspilot-api opspilot-worker"
 else
   log "starting API/worker directly (no systemd); logs in ${INSTALL_DIR}/data/"
-  mkdir -p "${INSTALL_DIR}/data"
-  chown -R "$APP_USER:$APP_USER" "${INSTALL_DIR}/data"
-  (
-    cd "$INSTALL_DIR"
-    nohup "$RUNUSER_BIN" -u "$APP_USER" -p -- env PATH="${INSTALL_DIR}/.venv/bin:/usr/local/bin:/usr/bin:/bin" "${INSTALL_DIR}/.venv/bin/python" -m uvicorn backend.app.main:app \
-      --host 127.0.0.1 --port "$API_PORT" \
-      >>"${INSTALL_DIR}/data/api.log" 2>&1 < /dev/null &
-    echo $! > "${INSTALL_DIR}/data/api.pid"
-    nohup "$RUNUSER_BIN" -u "$APP_USER" -p -- env PATH="${INSTALL_DIR}/.venv/bin:/usr/local/bin:/usr/bin:/bin" "${INSTALL_DIR}/.venv/bin/python" -m worker.main \
-      >>"${INSTALL_DIR}/data/worker.log" 2>&1 < /dev/null &
-    echo $! > "${INSTALL_DIR}/data/worker.pid"
-  )
+  start_direct_services
 fi
 
 # ---------------------------------------------------------------------------
@@ -709,16 +974,46 @@ if [[ $NGINX_OK -eq 1 ]]; then
   fi
 fi
 
+# Persist the deployment shape so the next re-run keeps it even when the
+# operator forgets the overrides. Only on success: a failed run must not
+# record a shape that never actually served.
+mkdir -p "$(dirname "$DEPLOY_STATE_FILE")"
+STATE_TMP="${DEPLOY_STATE_FILE}.tmp-$$"
+{
+  printf 'BIND_ADDR=%s\n' "$BIND_ADDR"
+  printf 'HTTP_PORT=%s\n' "$HTTP_PORT"
+  printf 'API_PORT=%s\n' "$API_PORT"
+  printf 'EXTERNAL_DB=%s\n' "$EXTERNAL"
+} > "$STATE_TMP"
+chmod 600 "$STATE_TMP"
+mv "$STATE_TMP" "$DEPLOY_STATE_FILE"
+DEPLOY_OK=1
+
 echo
 log "done."
 log "  install dir : ${INSTALL_DIR}"
 log "  env file    : ${ENV_FILE} (600, existing values never overwritten)"
+log "  deploy shape: ${DEPLOY_STATE_FILE} (BIND_ADDR=${BIND_ADDR} HTTP_PORT=${HTTP_PORT} API_PORT=${API_PORT} EXTERNAL_DB=${EXTERNAL}; reused on re-run)"
 log "  master key  : ${MASTER_KEY_FILE} (600 — back this up separately; losing it loses stored credentials)"
-log "  API         : http://127.0.0.1:${API_PORT} (loopback only)"
+if [[ -n "$BACKUP_FILE" ]]; then
+  log "  DB backup   : ${BACKUP_FILE} (pre-upgrade, verified; newest ${BACKUP_KEEP} kept)"
+fi
+EFFECTIVE_API_HOST="${OPSPILOT_API_HOST:-127.0.0.1}"
+if [[ "$EFFECTIVE_API_HOST" == "127.0.0.1" || "$EFFECTIVE_API_HOST" == "::1" ]]; then
+  log "  API         : http://127.0.0.1:${API_PORT} (loopback only)"
+else
+  warn "API binds ${EFFECTIVE_API_HOST}:${API_PORT} per ${ENV_FILE} — NOT loopback only. Anyone who can reach that address reaches the control plane API directly."
+  log "  API         : http://${EFFECTIVE_API_HOST}:${API_PORT} (EXPOSED — see warning above)"
+fi
+if [[ "${EFFECTIVE_ENV:-}" != "production" ]]; then
+  warn "OPSPILOT_ENV=${EFFECTIVE_ENV:-unset} — dev mode exposes /docs and CORS. Set OPSPILOT_ENV=production in ${ENV_FILE} for anything beyond local testing."
+fi
 if [[ $NGINX_OK -eq 1 ]]; then
   log "  frontend    : http://${BIND_ADDR}:${HTTP_PORT}/"
   if [[ "$BIND_ADDR" == "127.0.0.1" ]]; then
     log "                loopback only by design — front it with your TLS reverse proxy, or re-run with BIND_ADDR=0.0.0.0"
+  else
+    warn "frontend is bound to ${BIND_ADDR}:${HTTP_PORT}, beyond loopback — TLS and access control are on you."
   fi
 fi
 if [[ $ADMIN_CREATED -eq 1 ]]; then

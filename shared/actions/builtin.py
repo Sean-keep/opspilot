@@ -33,6 +33,7 @@ import hashlib
 import ipaddress
 import posixpath
 import re
+import socket
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -62,15 +63,19 @@ from shared.actions.params import (
 )
 from shared.actions.render import validate_path
 from shared.checks import parse_os_release
+from shared.config import get_settings
 from shared.executor.port import ExecContext, ExecResult
 
 __all__ = [
     "ALLOWED_SERVICE_PATTERNS",
     "ALLOWED_SUDO_RULES",
     "ISOLATED_STATE_MARKERS",
+    "check_artifact_url",
     "check_service_allowed",
+    "check_url",
     "classify_verify_output",
     "ensure_sudo_allowed",
+    "validate_tar_listing",
 ]
 
 
@@ -167,7 +172,6 @@ _BLOCKED_HOSTNAMES = frozenset(
 _BLOCKED_HOST_RANGES = (
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("100.64.0.0/10"),
-    ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fe80::/10"),
 )
 
@@ -175,7 +179,7 @@ _HOSTNAME_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
 )
 _RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_MODE_RE = re.compile(r"0?[0-7]{3}")
+_MODE_RE = re.compile(r"0?[0-7]{3}")  # always fullmatch: 4755 must not pass as 475
 _TELEGRAM_TOKEN_RE = re.compile(r"^[0-9]{6,12}:[A-Za-z0-9_-]{20,}$")
 _TELEGRAM_CHAT_RE = re.compile(r"^-?[0-9]{1,20}$")
 
@@ -225,8 +229,58 @@ def check_release_id(value: str) -> str:
     return value
 
 
-def check_url(url: str, *, label: str = "url") -> str:
-    """Scheme / host / port allowlist for anything that makes a request."""
+def _host_matches_allowlist(host: str, allowed_hosts: frozenset[str]) -> bool:
+    """Exact host, or ``*.suffix`` / ``.suffix`` for subdomains only."""
+    for entry in allowed_hosts:
+        entry = entry.strip().lower().rstrip(".")
+        if entry.startswith("*."):
+            entry = entry[1:]
+        if entry.startswith("."):
+            if host.endswith(entry) and host != entry[1:]:
+                return True
+        elif host == entry:
+            return True
+    return False
+
+
+def _parse_ip_loose(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IP literal, including inet_aton spellings curl would accept.
+
+    ``2130706433``, ``0x7f000001`` and ``0177.0.0.1`` are all 127.0.0.1 to
+    curl; a check that only recognises dotted-quad form is a bypass.
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    if re.fullmatch(r"[0-9][0-9a-fx.]*", host):
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return None
+    return None
+
+
+def check_url(
+    url: str,
+    *,
+    label: str = "url",
+    purpose: str = "generic",
+    allowed_hosts: frozenset[str] | None = None,
+    allowed_cidrs: tuple[str, ...] | None = None,
+) -> str:
+    """Scheme / host / port allowlist for anything that makes a request.
+
+    ``purpose="artifact"`` is the supply-chain fetch: when *allowed_hosts*
+    is configured the host must be on it, and a non-global IP literal is
+    refused unless that exact host was explicitly allowlisted (an internal
+    mirror the operator named). ``purpose="health"`` is a health probe: a
+    non-global IP literal must fall inside *allowed_cidrs* (default: the
+    configured healthcheck CIDRs, loopback only). Metadata / link-local
+    ranges are refused for every purpose. Hostnames are not resolved here —
+    the fetch runs on the managed host — so DNS rebinding to a private
+    address remains a residual risk the allowlist narrows but cannot close.
+    """
     parsed = urlparse(url)
     if parsed.scheme not in _HTTP_SCHEMES:
         raise ValueError(f"{label} scheme must be http or https, got {parsed.scheme!r}")
@@ -234,8 +288,10 @@ def check_url(url: str, *, label: str = "url") -> str:
         raise ValueError(f"{label} must not embed credentials")
     if parsed.fragment:
         raise ValueError(f"{label} must not contain a fragment")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"{label} must not contain control characters")
 
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         raise ValueError(f"{label} must have a host")
     if host in _BLOCKED_HOSTNAMES:
@@ -249,17 +305,155 @@ def check_url(url: str, *, label: str = "url") -> str:
     if resolved_port not in _HTTP_PORTS:
         raise ValueError(f"{label} port {resolved_port} is not on the allowlist")
 
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        if not _HOSTNAME_RE.match(host):
-            raise ValueError(f"{label} has an invalid host {host!r}") from None
-    else:
-        if any(addr in net for net in _BLOCKED_HOST_RANGES):
-            raise ValueError(f"{label} host {host} is in a blocked range")
-        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-            raise ValueError(f"{label} host {host} is not an acceptable target")
+    allowlisted = bool(allowed_hosts) and _host_matches_allowlist(
+        host, allowed_hosts or frozenset()
+    )
+    if purpose == "artifact" and allowed_hosts and not allowlisted:
+        raise ValueError(
+            f"{label} host {host!r} is not on OPSPILOT_ARTIFACT_ALLOWED_HOSTS"
+        )
+
+    addr = _parse_ip_loose(host)
+    if addr is None:
+        if not _HOSTNAME_RE.fullmatch(host):
+            raise ValueError(f"{label} has an invalid host {host!r}")
+        return url
+
+    if any(addr in net for net in _BLOCKED_HOST_RANGES) or addr.is_link_local \
+            or addr.is_multicast or addr.is_unspecified:
+        raise ValueError(f"{label} host {host} is in a blocked range")
+    if addr.is_global:
+        return url
+    # Non-global literal (private / loopback / reserved) from here.
+    if purpose == "artifact":
+        if allowlisted:
+            return url
+        raise ValueError(
+            f"{label} host {host} is a non-public address; name it in "
+            "OPSPILOT_ARTIFACT_ALLOWED_HOSTS if it is your artifact mirror"
+        )
+    if purpose == "health":
+        cidrs = allowed_cidrs
+        if cidrs is None:
+            cidrs = get_settings().healthcheck_cidrs()
+        for cidr in cidrs:
+            try:
+                if addr in ipaddress.ip_network(cidr, strict=False):
+                    return url
+            except ValueError:
+                continue
+        raise ValueError(
+            f"{label} host {host} is outside OPSPILOT_HEALTHCHECK_ALLOWED_CIDRS"
+        )
     return url
+
+
+def check_artifact_url(url: str, *, label: str = "artifact_url") -> str:
+    """Artifact fetch gate, wired to the configured allowlist.
+
+    In production an empty ``OPSPILOT_ARTIFACT_ALLOWED_HOSTS`` refuses the
+    fetch outright: an allowlist that is defined but never enforced (the old
+    behaviour) is worse than none, because operators believe it protects
+    them. Outside production an empty list keeps the dev quickstart working,
+    still with the private-range refusal in :func:`check_url`.
+    """
+    settings = get_settings()
+    hosts = settings.artifact_hosts()
+    if settings.env == "production" and not hosts:
+        raise ValueError(
+            "OPSPILOT_ARTIFACT_ALLOWED_HOSTS is not configured; refusing to "
+            "fetch artifacts in production without a host allowlist"
+        )
+    return check_url(url, label=label, purpose="artifact", allowed_hosts=hosts or None)
+
+
+#: Cap on tar members screened before unpacking; a release bigger than this
+#: is not a release, it is a listing DoS.
+_MAX_TAR_MEMBERS = 200_000
+
+
+def validate_tar_listing(listing: str, *, strip_components: int = 1) -> list[str]:
+    """Screen ``tar -tvzf`` output for members that would escape the target.
+
+    The unpack runs ``--strip-components=1`` into ``releases/<id>``; this
+    mirrors that arithmetic and refuses absolute names, any ``..``
+    component, symlink/hardlink targets that leave the tree, device/fifo
+    members, setuid/setgid modes, and — the classic tar escape — a later
+    member written *through* an earlier symlinked directory. Returns the
+    list of problems (empty means safe to unpack).
+    """
+    problems: list[str] = []
+    symlink_dirs: set[str] = set()
+    lines = [ln for ln in listing.splitlines() if ln.strip()]
+    if len(lines) > _MAX_TAR_MEMBERS:
+        return [f"archive has {len(lines)} members (limit {_MAX_TAR_MEMBERS})"]
+    for line in lines:
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            problems.append(f"unparseable tar member line: {line[:120]!r}")
+            continue
+        mode, _owner, _size, _date, _time, rest = parts
+        kind = mode[0] if mode else "?"
+        if kind in "cbp":
+            problems.append(f"device/fifo member refused: {rest[:120]!r}")
+            continue
+        if len(mode) >= 7 and (mode[3] in "sS" or mode[6] in "sS"):
+            problems.append(f"setuid/setgid member refused: {rest[:120]!r}")
+            continue
+        name, target = rest, ""
+        if kind == "l" and " -> " in rest:
+            name, target = rest.split(" -> ", 1)
+        elif kind == "h" and " link to " in rest:
+            name, target = rest.split(" link to ", 1)
+        name = name.strip()
+        target = target.strip()
+        if name.startswith("/"):
+            problems.append(f"absolute member path refused: {name!r}")
+            continue
+        components = [c for c in name.split("/") if c not in ("", ".")]
+        if any(c == ".." for c in components):
+            problems.append(f"member path escapes the release: {name!r}")
+            continue
+        effective = components[strip_components:]
+        if not effective:
+            if kind != "d":
+                problems.append(f"member strips to nothing: {name!r}")
+            continue
+        effective_path = "/".join(effective)
+        if any(effective_path.startswith(d + "/") for d in symlink_dirs):
+            problems.append(f"member writes through a symlinked dir: {name!r}")
+            continue
+        if kind in "lh":
+            if not target:
+                problems.append(f"link member without a target: {name!r}")
+                continue
+            if target.startswith("/"):
+                problems.append(f"link target is absolute: {name!r} -> {target!r}")
+                continue
+            target_parts = [c for c in target.split("/") if c not in ("", ".")]
+            if kind == "h":
+                # Hardlink targets are archive-root relative.
+                resolved = target_parts[strip_components:]
+                if any(c == ".." for c in target_parts) or not resolved:
+                    problems.append(f"hardlink target escapes: {name!r} -> {target!r}")
+                    continue
+            else:
+                # Symlink targets are relative to the link's directory.
+                depth = len(effective) - 1
+                escaped = False
+                for part in target_parts:
+                    if part == "..":
+                        depth -= 1
+                        if depth < 0:
+                            escaped = True
+                            break
+                    else:
+                        depth += 1
+                if escaped:
+                    problems.append(f"symlink target escapes: {name!r} -> {target!r}")
+                    continue
+                symlink_dirs.add(effective_path)
+    return problems
 
 
 def _sha256_hex(data: str | bytes) -> str:
@@ -546,7 +740,7 @@ class FileRenderParams(ParamsModel):
 
     @model_validator(mode="after")
     def _check(self) -> FileRenderParams:
-        if not _MODE_RE.match(self.mode):
+        if not _MODE_RE.fullmatch(self.mode):
             raise ValueError(f"mode must be 3 or 4 octal digits, got {self.mode!r}")
         return self
 
@@ -563,9 +757,21 @@ class FileRender(_Bases):
 
         if p.kind == "directory":
             made = self._exec(ctx, ["mkdir", "-p", "--", p.path])
-            self._exec(ctx, ["chmod", p.mode, "--", p.path])
+            if not made.ok:
+                return self._from_exec(made, f"ensured directory {p.path}")
+            chmodded = self._exec(ctx, ["chmod", p.mode, "--", p.path])
+            if not chmodded.ok:
+                return ActionResult.failure(
+                    f"could not chmod {p.path} to {p.mode}",
+                    stderr=chmodded.stderr[:500],
+                )
             if p.owner:
-                self._exec(ctx, ["chown", p.owner, "--", p.path])
+                chowned = self._exec(ctx, ["chown", p.owner, "--", p.path])
+                if not chowned.ok:
+                    return ActionResult.failure(
+                        f"could not chown {p.path} to {p.owner}",
+                        stderr=chowned.stderr[:500],
+                    )
             return self._from_exec(made, f"ensured directory {p.path}")
 
         # No sudo anywhere in here. This action writes where the SSH user can
@@ -591,15 +797,41 @@ class FileRender(_Bases):
                 f"could not create {parent}", stderr=made.stderr[:500]
             )
 
+        # Create the tmp file at 0600 *before* any content lands in it: the
+        # old order (dd, then chmod) left secrets world-readable under the
+        # default umask for the whole write, and a failed chmod still
+        # reported success. Removing a pre-existing tmp first also means a
+        # planted symlink there is unlinked, never followed by dd.
+        self._exec(ctx, ["rm", "-f", "--", tmp])
+        created = self._exec(ctx, ["install", "-m", "0600", "--", "/dev/null", tmp])
+        if not created.ok:
+            return ActionResult.failure(
+                f"could not create {tmp}", stderr=created.stderr[:500]
+            )
+
         # `dd of=` consumes stdin and writes nothing back. `tee` would echo the
-        # contents into stdout, and stdout is part of what we persist.
+        # contents into stdout, and stdout is part of what we persist. It
+        # truncates the 0600 file in place, so the mode survives the write.
         write = self._exec(ctx, ["dd", f"of={tmp}", "status=none"], stdin=p.content)
         if not write.ok:
+            self._exec(ctx, ["rm", "-f", "--", tmp])
             return ActionResult.failure(f"could not write {tmp}", stderr=write.stderr[:500])
 
-        self._exec(ctx, ["chmod", p.mode, "--", tmp])
+        chmodded = self._exec(ctx, ["chmod", p.mode, "--", tmp])
+        if not chmodded.ok:
+            self._exec(ctx, ["rm", "-f", "--", tmp])
+            return ActionResult.failure(
+                f"could not chmod {tmp} to {p.mode}; refusing to install it",
+                stderr=chmodded.stderr[:500],
+            )
         if p.owner:
-            self._exec(ctx, ["chown", p.owner, "--", tmp])
+            chowned = self._exec(ctx, ["chown", p.owner, "--", tmp])
+            if not chowned.ok:
+                self._exec(ctx, ["rm", "-f", "--", tmp])
+                return ActionResult.failure(
+                    f"could not chown {tmp} to {p.owner}; refusing to install it",
+                    stderr=chowned.stderr[:500],
+                )
         rename = self._exec(ctx, ["mv", "-f", "--", tmp, p.path])
         if not rename.ok:
             return ActionResult.failure(
@@ -635,7 +867,7 @@ class FetchReleaseParams(ParamsModel):
     @model_validator(mode="after")
     def _check(self) -> FetchReleaseParams:
         check_release_id(self.release_id)
-        check_url(self.source, label="source")
+        check_artifact_url(self.source, label="source")
         _no_state_path(f"{self.app_root}/releases/{self.release_id}")
         return self
 
@@ -664,25 +896,62 @@ class AppFetchRelease(_Bases):
                 f"could not create {p.app_root}/releases", stderr=made.stderr[:500]
             )
 
-        fetch = self._exec(
-            ctx,
-            [
-                "curl",
-                "-fsSL",
-                "--proto",
-                "=http,https",
-                "--max-time",
-                "600",
-                "-o",
-                artifact,
-                "--",
-                p.source,
-            ],
-        )
-        if not fetch.ok:
-            return ActionResult.failure(
-                f"fetch failed for {p.source}", stderr=fetch.stderr[:500]
+        # Redirects are followed by hand, never by curl -L: every hop is
+        # re-checked against the artifact allowlist / private-range rules,
+        # so an allowlisted host cannot bounce the fetch at the cloud
+        # metadata address or an intranet service.
+        current = p.source
+        redirects = 0
+        while True:
+            fetch = self._exec(
+                ctx,
+                [
+                    "curl",
+                    "-fsS",
+                    "--proto",
+                    "=http,https",
+                    "--proto-redir",
+                    "=http,https",
+                    "--max-time",
+                    "600",
+                    "-o",
+                    artifact,
+                    "-w",
+                    "%{http_code} %{redirect_url}",
+                    "--",
+                    current,
+                ],
             )
+            if not fetch.ok:
+                return ActionResult.failure(
+                    f"fetch failed for {current}", stderr=fetch.stderr[:500]
+                )
+            parts = fetch.stdout.strip().split(None, 1)
+            code = parts[0] if parts else ""
+            if code in {"301", "302", "303", "307", "308"}:
+                location = parts[1].strip() if len(parts) > 1 else ""
+                if redirects >= 5:
+                    return ActionResult.failure(
+                        f"too many redirects fetching {p.source}"
+                    )
+                if not location:
+                    return ActionResult.failure(
+                        f"redirect without a location fetching {current}"
+                    )
+                try:
+                    check_artifact_url(location, label="redirect")
+                except ValueError as exc:
+                    return ActionResult.failure(
+                        f"refusing redirect from {current}: {exc}"
+                    )
+                current = location
+                redirects += 1
+                continue
+            if not code.startswith("2"):
+                return ActionResult.failure(
+                    f"fetch of {current} returned HTTP {code or 'unknown'}"
+                )
+            break
 
         actual = ""
         if p.checksum:
@@ -703,6 +972,8 @@ class AppFetchRelease(_Bases):
                 "release_id": p.release_id,
                 "artifact": artifact,
                 "source": p.source,
+                "final_url": current,
+                "redirects": redirects,
                 "sha256": actual or None,
                 "checksum_verified": bool(p.checksum),
             },
@@ -764,8 +1035,35 @@ class AppInstallRelease(_Bases):
                     f"could not create {target}", stderr=made.stderr[:500]
                 )
 
+            # Screen the member list before unpacking: GNU tar's own
+            # sanitisation does not stop a symlinked dir inside the archive
+            # redirecting later members outside the release tree.
+            listing = self._exec(ctx, ["tar", "-tvzf", artifact])
+            if not listing.ok:
+                self._exec(ctx, ["rm", "-rf", "--", target])
+                return ActionResult.failure(
+                    "could not list artifact members", stderr=listing.stderr[:500]
+                )
+            problems = validate_tar_listing(listing.stdout)
+            if problems:
+                self._exec(ctx, ["rm", "-rf", "--", target])
+                return ActionResult.failure(
+                    "artifact contains members that escape the release tree",
+                    problems=problems[:10],
+                )
+
             unpack = self._exec(
-                ctx, ["tar", "-xzf", artifact, "-C", target, "--strip-components=1"]
+                ctx,
+                [
+                    "tar",
+                    "-xzf",
+                    artifact,
+                    "-C",
+                    target,
+                    "--strip-components=1",
+                    "--no-same-owner",
+                    "--no-same-permissions",
+                ],
             )
             if not unpack.ok:
                 # Leave nothing half-unpacked behind: a partial release directory
@@ -955,7 +1253,7 @@ class RenderUnitParams(ParamsModel):
             raise ValueError("unit_path must be a .service file")
         if "/" in self.unit_path[len("/etc/systemd/system/") :]:
             raise ValueError("unit_path must not create subdirectories")
-        if not _MODE_RE.match(self.mode):
+        if not _MODE_RE.fullmatch(self.mode):
             raise ValueError(f"mode must be 3 or 4 octal digits, got {self.mode!r}")
         return self
 
@@ -1111,7 +1409,7 @@ class HttpCheckParams(ParamsModel):
 
     @model_validator(mode="after")
     def _check(self) -> HttpCheckParams:
-        check_url(self.url)
+        check_url(self.url, purpose="health")
         return self
 
 
@@ -1138,8 +1436,10 @@ class HttpCheck(_Bases):
                 "%{http_code}",
                 "--max-time",
                 str(p.timeout_seconds),
+                # No -L: a redirect is a status to compare, not a hop to
+                # follow into an unchecked target.
                 "--max-redirs",
-                "3",
+                "0",
                 "--",
                 p.url,
             ],
