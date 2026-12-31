@@ -24,8 +24,17 @@ from backend.app.api.routing import AppRouter
 from backend.app.auth.deps import DbSession, require_permission
 from backend.app.auth.models import User
 from backend.app.auth.service import AuthService
-from backend.app.core.errors import Forbidden, Unauthenticated
+from backend.app.catalog.service import (
+    CatalogService,
+    InvalidTransition,
+    TemplateConflict,
+)
+from backend.app.core.errors import Conflict, Forbidden, NotFound, Unauthenticated, ValidationError
 from backend.app.core.security import decode_access_token
+from backend.app.deployments.schemas import DeployCreate, RollbackCreate
+from backend.app.deployments.service import DeploymentService
+from backend.app.inventory.models import SERVER_ACTIVE, Server
+from backend.app.inventory.service import InventoryService
 from backend.app.orchestrator.schemas import (
     RunResolveOut,
     RunResolveRequest,
@@ -66,6 +75,51 @@ def _task_detail(service: TaskService, task_id: int) -> TaskDetailOut:
 
 
 # --------------------------------------------------------------------------
+#: The permission each kind needs *on top of* ``task.create``. The generic
+#: endpoint used to check only ``task.create`` and pass ``params`` through
+#: verbatim, so a role holding nothing else could submit a self-authored
+#: template body or a hand-built deploy — every dedicated gate decorative.
+KIND_PERMISSIONS: dict[str, str] = {
+    "server.check": "server.check",
+    "template.apply": "template.apply",
+    "app.deploy": "deployment.create",
+    "app.rollback": "deployment.rollback",
+}
+
+#: Categories whose templates reconfigure a shared service; mirrors
+#: ``backend.app.catalog.router.MIDDLEWARE_CATEGORIES``.
+_MIDDLEWARE_CATEGORIES = frozenset({"middleware", "database"})
+
+
+def _require_kind_permission(service: TaskService, user: User, kind: str) -> None:
+    permission = KIND_PERMISSIONS.get(kind)
+    if permission is None:
+        raise ValidationError(
+            f"unsupported task kind {kind!r}; accepted kinds are {sorted(KIND_PERMISSIONS)}"
+        )
+    if not AuthService(service.session).has_permission(user, permission):
+        raise Forbidden(f"submitting a {kind!r} task needs {permission!r}")
+
+
+def _require_active_targets(service: TaskService, server_ids: list[int]) -> None:
+    """Every target must exist and be active — checked before anything queues."""
+    for server_id in dict.fromkeys(server_ids):
+        row = service.session.get(Server, server_id)
+        if row is None:
+            raise NotFound(f"server {server_id} not found")
+        if row.status != SERVER_ACTIVE:
+            raise ValidationError(f"server {server_id} is {row.status}, not active")
+
+
+def _reject_unknown_params(kind: str, params: dict[str, Any], allowed: set[str]) -> None:
+    unknown = sorted(set(params) - allowed)
+    if unknown:
+        raise ValidationError(
+            f"{kind} params may only carry {sorted(allowed)}; refused {unknown}. "
+            "Executable bodies are rebuilt server-side, never accepted from the caller."
+        )
+
+
 @router.post("", response_model=TaskOut, status_code=201)
 def create_task(
     payload: TaskCreate,
@@ -76,15 +130,46 @@ def create_task(
 ) -> TaskOut:
     """Submit work to one or more servers.
 
+    ``task.create`` is necessary but not sufficient: each kind also needs its
+    own permission (``server.check`` / ``template.apply`` /
+    ``deployment.create`` / ``deployment.rollback``), and ``params`` is a
+    *reference* to work, never the work itself. A template is named by
+    ``template_name``/``template_version`` and its body is rebuilt from the
+    published catalog row; a deploy carries the same fields as
+    ``POST /applications/{id}/deploy`` and goes through the same service.
+    A caller-supplied ``spec``/``deploy`` body is refused outright.
+
     Send an ``Idempotency-Key`` header to make retries of the same request
     safe: the original task comes back with status **200** instead of a second
     task being queued. Reusing a key with a *different* body is a 409.
     """
+    _require_kind_permission(service, user, payload.kind)
+    server_ids = [t.server_id for t in payload.targets]
+    _require_active_targets(service, server_ids)
+    params = dict(payload.params or {})
+
+    if payload.kind in {"app.deploy", "app.rollback"}:
+        task, created = _submit_deployment(
+            service, payload, params, server_ids, user, idempotency_key or ""
+        )
+        if not created:
+            response.status_code = 200
+        return TaskOut(**service.to_out(task))
+
+    if payload.kind == "server.check":
+        _reject_unknown_params(payload.kind, params, set())
+        inventory = InventoryService(service.session)
+        for server_id in dict.fromkeys(server_ids):
+            inventory.require_checkable(server_id)
+        rebuilt: dict[str, Any] = {"server_ids": sorted(dict.fromkeys(server_ids))}
+    else:  # template.apply
+        rebuilt = _rebuild_template_params(service, user, params)
+
     body = {
         "kind": payload.kind,
         "title": payload.title,
-        "params": payload.params,
-        "targets": [t.server_id for t in payload.targets],
+        "params": rebuilt,
+        "targets": server_ids,
     }
     request_hash = ""
     if idempotency_key:
@@ -97,8 +182,8 @@ def create_task(
     task, created = service.create(
         kind=payload.kind,
         title=payload.title,
-        params=payload.params,
-        server_ids=[t.server_id for t in payload.targets],
+        params=rebuilt,
+        server_ids=server_ids,
         actor_id=user.id,
         actor_name=user.username,
         idempotency_key=idempotency_key or "",
@@ -108,6 +193,117 @@ def create_task(
         # Replay: the client already has this task. 200, not 201.
         response.status_code = 200
     return TaskOut(**service.to_out(task))
+
+
+def _rebuild_template_params(
+    service: TaskService, user: User, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Name a published template; the body comes from the catalog, not the wire."""
+    _reject_unknown_params(
+        "template.apply",
+        params,
+        {"template_name", "template_version", "inputs", "config_ref"},
+    )
+    name = params.get("template_name")
+    version = params.get("template_version")
+    inputs = params.get("inputs") or {}
+    config_ref = params.get("config_ref") or ""
+    if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
+        raise ValidationError(
+            "template.apply params must name template_name and template_version; "
+            "the published body is loaded server-side"
+        )
+    if not isinstance(inputs, dict) or not isinstance(config_ref, str):
+        raise ValidationError("template.apply inputs must be an object, config_ref a string")
+
+    catalog = CatalogService(service.session)
+    template = catalog.get_by_name(name)
+    if template is None:
+        raise NotFound(f"no template {name!r}")
+    if template.category in _MIDDLEWARE_CATEGORIES and not AuthService(
+        service.session
+    ).has_permission(user, "middleware.install"):
+        raise Forbidden(
+            f"template {name!r} is in category {template.category!r}; "
+            "applying it needs 'middleware.install' as well as 'template.apply'"
+        )
+    try:
+        return catalog.build_apply_params(
+            name, version, inputs=inputs, config_ref=config_ref
+        )
+    except (TemplateConflict, InvalidTransition) as exc:
+        raise Conflict(str(exc)) from exc
+
+
+def _submit_deployment(
+    service: TaskService,
+    payload: TaskCreate,
+    params: dict[str, Any],
+    server_ids: list[int],
+    user: User,
+    idempotency_key: str,
+) -> tuple[Any, bool]:
+    """Route app.deploy / app.rollback through DeploymentService, verbatim.
+
+    The params are the dedicated endpoints' fields, so application/environment
+    constraints, plan validation, the busy-environment mutex and the
+    deployment record all apply exactly as they do there. ``deployment_id``
+    and ``config_ref`` are outputs of that path, never caller inputs.
+    """
+    deployments = DeploymentService(service.session)
+    targets = [{"server_id": sid} for sid in server_ids]
+    if payload.kind == "app.deploy":
+        _reject_unknown_params(
+            payload.kind,
+            params,
+            {
+                "application_id",
+                "environment",
+                "release_version",
+                "artifact_url",
+                "artifact_checksum",
+                "module_name",
+                "app_port",
+                "python_version",
+                "requirements",
+                "config",
+            },
+        )
+        application_id = params.get("application_id")
+        if not isinstance(application_id, int) or isinstance(application_id, bool):
+            raise ValidationError("app.deploy params must carry an integer application_id")
+        deploy_payload = DeployCreate.model_validate(
+            {**{k: v for k, v in params.items() if k != "application_id"}, "targets": targets}
+        )
+        record, created = deployments.create(
+            application_id,
+            deploy_payload,
+            actor_id=user.id,
+            actor_name=user.username,
+            idempotency_key=idempotency_key,
+        )
+    else:
+        _reject_unknown_params(payload.kind, params, {"deployment_id", "confirm", "reason"})
+        deployment_id = params.get("deployment_id")
+        if not isinstance(deployment_id, int) or isinstance(deployment_id, bool):
+            raise ValidationError("app.rollback params must carry an integer deployment_id")
+        rollback_payload = RollbackCreate.model_validate(
+            {
+                "targets": targets,
+                "confirm": params.get("confirm", False),
+                "reason": params.get("reason", ""),
+            }
+        )
+        record, created = deployments.rollback(
+            deployment_id,
+            rollback_payload,
+            actor_id=user.id,
+            actor_name=user.username,
+            idempotency_key=idempotency_key,
+        )
+    if record.task_id is None:  # pragma: no cover - service always links a task
+        raise Conflict("deployment was recorded without a task")
+    return service.get(record.task_id), created
 
 
 @router.get("", response_model=list[TaskOut])

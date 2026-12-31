@@ -258,6 +258,35 @@ def _seed_task(
 ) -> tuple[Task, TaskRun]:
     raw_ref: Any = body.get("template")
     ref: dict[str, Any] = raw_ref if isinstance(raw_ref, dict) else {}
+    if kind == "template.apply" and ref.get("name"):
+        # The worker re-verifies the body against the catalog, so the fixture
+        # publishes exactly the body it queues.
+        from shared.templates import TemplateSpec
+
+        from backend.app.catalog.models import Template, TemplateVersion
+
+        template = Template(
+            name=str(ref["name"]), category="runtime", description="",
+            latest_version=str(ref.get("version", "1.0.0")),
+        )
+        db.add(template)
+        db.flush()
+        try:
+            spec_json = TemplateSpec.model_validate(body.get("spec") or {}).model_dump()
+        except Exception:
+            spec_json = dict(body.get("spec") or {})
+        db.add(
+            TemplateVersion(
+                template_id=template.id,
+                version=str(ref.get("version", "1.0.0")),
+                status="PUBLISHED",
+                checksum=str(ref.get("checksum", "")),
+                spec_json=spec_json,
+                inputs_schema_json=dict(body.get("inputs_schema") or {}),
+                notes="",
+            )
+        )
+        db.flush()
     title = f"apply {ref.get('name', '?')} {ref.get('version', '?')}"
     task = Task(
         kind=kind,

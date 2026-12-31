@@ -256,7 +256,7 @@ def _seed_deployment(
     env = AppEnvironment(
         application_id=app.id,
         name="production",
-        config_ref=CONFIG_REF,
+        config_ref=config_ref if with_secret else "",
         service_name="opspilot-billing",
         unit_path="/etc/systemd/system/opspilot-billing.service",
         health_url="http://127.0.0.1:8000/healthz",
@@ -322,6 +322,7 @@ def _seed_deployment(
         attempt=1,
     )
     db.add(run)
+    record.task_id = task.id
     db.commit()
     return task, run, int(record.id)
 

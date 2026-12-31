@@ -76,6 +76,11 @@ VERSION_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 SERVICE_NAME_RE: Final = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$")
 PACKAGE_RE: Final = re.compile(r"^[a-z0-9][a-z0-9+.-]{0,63}$")
 PORT_RE: Final = re.compile(r"^[0-9]{1,5}$")
+MODULE_NAME_RE: Final = re.compile(
+    r"^[a-z_][a-z0-9_]{0,63}(\.[a-z_][a-z0-9_]{0,63}){0,3}$"
+)
+HOST_RE: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$")
+SHA256_RE: Final = re.compile(r"^[a-f0-9]{64}$")
 
 #: Remote path prefixes a template may write to by default. Anything else is a
 #: traversal attempt or an accident; both must be refused.
@@ -118,6 +123,30 @@ VALID_VALUE_KEYS: Final = frozenset(
         "package",
         "packages",
         "port",
+        # Input names templates splice into config-file bodies. The shape
+        # check keys off the *name*, so these must be listed or a newline in
+        # the value becomes a second directive in the rendered file.
+        "module_name",
+        "app_user",
+        "app_root",
+        "program_name",
+        "program_path",
+        "unit_path",
+        "site_path",
+        "datadir",
+        "release_id",
+        "artifact_sha256",
+        "server_name",
+        "mysql_host",
+        "redis_host",
+        "upstream_host",
+        "mysql_user",
+        "redis_user",
+        "app_port",
+        "listen_port",
+        "mysql_port",
+        "redis_port",
+        "upstream_port",
     }
 )
 
@@ -245,7 +274,7 @@ def validate_value_for(field: str, value: Any, *, path_mode: str = "write") -> A
             # One element of a literal ``packages: [...]`` list. The template
             # walker visits it as ``params.packages[0]`` and hands us the item,
             # so it is a *name* to check, not the list field to re-shape.
-            if not PACKAGE_RE.match(value):
+            if not PACKAGE_RE.fullmatch(value):
                 raise RenderError(f"invalid package name {value!r}")
             return value
         if not isinstance(value, (list, tuple)):
@@ -255,32 +284,47 @@ def validate_value_for(field: str, value: Any, *, path_mode: str = "write") -> A
         return list(value)
 
     if not isinstance(value, str):
-        if field == "port":
+        if field == "port" or field.endswith("_port"):
             value = str(value)
         else:
             raise RenderError(f"{field} must be a string, got {type(value).__name__}")
 
-    if field in {"username", "user", "owner", "group"}:
-        if not USERNAME_RE.match(value):
+    if field in {"username", "user", "owner", "group", "app_user", "mysql_user", "redis_user"}:
+        if not USERNAME_RE.fullmatch(value):
             raise RenderError(f"invalid {field} {value!r}")
-    elif field in {"path", "file_path"}:
+    elif field in {"path", "file_path", "app_root", "program_path", "unit_path", "site_path"}:
         if path_mode == "read":
             validate_read_path(value)
         elif path_mode == "write":
             validate_path(value)
         else:
             raise ValueError(f"unknown path_mode {path_mode!r}")
+    elif field == "datadir":
+        # Probed, never written by the template: read-path shape only.
+        validate_read_path(value)
     elif field in {"version", "python_version"}:
-        if not VERSION_RE.match(value):
+        if not VERSION_RE.fullmatch(value):
             raise RenderError(f"invalid {field} {value!r}")
-    elif field in {"service", "service_name", "unit", "unit_name", "program"}:
-        if not SERVICE_NAME_RE.match(value):
+    elif field in {"service", "service_name", "unit", "unit_name", "program", "program_name"}:
+        if not SERVICE_NAME_RE.fullmatch(value):
             raise RenderError(f"invalid {field} {value!r}")
     elif field == "package":
-        if not PACKAGE_RE.match(value):
+        if not PACKAGE_RE.fullmatch(value):
             raise RenderError(f"invalid package name {value!r}")
-    elif field == "port":
-        if not PORT_RE.match(value):
+    elif field == "module_name":
+        if not MODULE_NAME_RE.fullmatch(value):
+            raise RenderError(f"invalid module_name {value!r}")
+    elif field in {"server_name", "mysql_host", "redis_host", "upstream_host"}:
+        if not HOST_RE.fullmatch(value):
+            raise RenderError(f"invalid {field} {value!r}")
+    elif field == "release_id":
+        if not VERSION_RE.fullmatch(value):
+            raise RenderError(f"invalid release_id {value!r}")
+    elif field == "artifact_sha256":
+        if not SHA256_RE.fullmatch(value):
+            raise RenderError("invalid artifact_sha256")
+    elif field in {"port", "app_port", "listen_port", "mysql_port", "redis_port", "upstream_port"}:
+        if not PORT_RE.fullmatch(value):
             raise RenderError(f"invalid port {value!r}")
         number = int(value)
         if not 1 <= number <= 65535:
@@ -313,6 +357,11 @@ def render(
         root = match.group("root")
         name = match.group("name")
         value = _lookup(root, name, inputs, server_map)
+        if isinstance(value, str) and any(c in value for c in "\n\r\x00"):
+            # A substituted value is one token or one config line, never a
+            # block. A newline here is how an input becomes a second
+            # directive in a rendered unit/nginx/supervisor file.
+            raise RenderError(f"{root}.{name} must not contain newlines")
         checked = validate_value_for(name, value)
         if isinstance(checked, (list, tuple)):
             # A list cannot be spliced into a single argv token safely. Callers
