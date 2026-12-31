@@ -1,14 +1,16 @@
 """Task API: submit, observe, stop, retry, and rule on UNKNOWN runs.
 
-Plus the SSE stream at ``/tasks/{id}/events``. The stream authenticates through
-a query parameter because ``EventSource`` cannot set an ``Authorization``
-header — a documented trade-off in docs/security-model.md, and the endpoint is
-read-only.
+Plus the SSE stream at ``/tasks/{id}/events``. ``EventSource`` cannot set an
+``Authorization`` header, so the client first mints a 60-second, single-task,
+single-use ticket (``POST /tasks/{id}/events/ticket``, header-authenticated)
+and passes only that in the query string — never the access token, which
+proxy access logs would otherwise record verbatim.
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import hashlib
 import json
 from collections.abc import AsyncIterator
@@ -22,7 +24,7 @@ from sqlalchemy import select
 
 from backend.app.api.routing import AppRouter
 from backend.app.auth.deps import DbSession, require_permission
-from backend.app.auth.models import User
+from backend.app.auth.models import USER_ACTIVE, User
 from backend.app.auth.service import AuthService
 from backend.app.catalog.service import (
     CatalogService,
@@ -30,7 +32,11 @@ from backend.app.catalog.service import (
     TemplateConflict,
 )
 from backend.app.core.errors import Conflict, Forbidden, NotFound, Unauthenticated, ValidationError
-from backend.app.core.security import decode_access_token
+from backend.app.core.security import (
+    SSE_TICKET_TTL_SECONDS,
+    create_sse_ticket,
+    decode_sse_ticket,
+)
 from backend.app.credentials.service import CredentialService
 from backend.app.deployments.schemas import DeployCreate, RollbackCreate
 from backend.app.deployments.service import DeploymentService
@@ -533,37 +539,67 @@ def _sse_format(payload: dict[str, Any], *, event: str = "message", event_id: st
     return "\n".join(lines) + "\n"
 
 
+#: Spent ticket ids (jti -> expiry). A ticket is single-use: one connect
+#: consumes it, so a copy lifted from a log line cannot be replayed. The
+#: registry is process-local and entries die with the ticket itself (60s);
+#: an API restart forgets spent ids, but the ticket still expires on time.
+_spent_ticket_jtis: dict[str, dt.datetime] = {}
+
+
+def _consume_ticket(jti: str, expires_at: dt.datetime) -> bool:
+    now = dt.datetime.now(dt.UTC)
+    for spent, expiry in list(_spent_ticket_jtis.items()):
+        if expiry <= now:
+            del _spent_ticket_jtis[spent]
+    if not jti or jti in _spent_ticket_jtis:
+        return False
+    _spent_ticket_jtis[jti] = expires_at
+    return True
+
+
+@router.post("/{task_id}/events/ticket")
+def task_events_ticket(task_id: int, user: CanRead, service: ServiceDep) -> dict[str, Any]:
+    """Mint a 60-second single-use ticket for this task's event stream."""
+    service.get(task_id)  # 404 before minting anything
+    return {
+        "ticket": create_sse_ticket(user.id, user.username, task_id),
+        "expires_in": SSE_TICKET_TTL_SECONDS,
+    }
+
+
 @router.get("/{task_id}/events")
 async def task_events(
     task_id: int,
     request: Request,
     service: ServiceDep,
-    token: str | None = Query(default=None),
+    ticket: str | None = Query(default=None),
 ) -> StreamingResponse:
     """Server-sent progress stream.
 
-    **Auth is the ``?token=`` query parameter**, not a header: ``EventSource``
-    cannot set headers. The token is the same access token used everywhere
-    else, and this endpoint only ever reads. If your reverse proxy can forward
-    an ``Authorization`` header to an ``EventSource`` polyfill, switch to that.
+    **Auth is the ``?ticket=`` query parameter**: a 60-second, single-task,
+    single-use ticket from ``POST /{task_id}/events/ticket``. The access
+    token itself is refused here — it must never reach a URL that proxies
+    log. User status and ``task.read`` are re-checked at connect time, so
+    disabling an account or revoking the role stops new streams at once.
 
-    Emits ``snapshot`` once, then ``log`` frames as rows appear, then ``state``
-    when a run or the task changes status. Ends with ``done`` when the task is
-    in a terminal state.
+    Emits ``hello`` once, then ``log`` frames as rows appear, then ``state``
+    when a run or the task changes status. Ends with ``done`` when the task
+    is in a terminal state.
     """
-    if not token:
-        raise Unauthenticated("missing access token")
-    try:
-        token_payload = decode_access_token(token)
-    except Exception as exc:
-        raise Unauthenticated("invalid access token") from exc
+    if not ticket:
+        raise Unauthenticated("missing stream ticket")
+    ticket_payload = decode_sse_ticket(ticket, task_id=task_id)
+    if not _consume_ticket(ticket_payload.jti, ticket_payload.expires_at):
+        raise Unauthenticated("stream ticket has already been used")
 
     auth = AuthService(service.session)
-    user = auth.get_user_by_id(token_payload.user_id)
+    user = auth.get_user_by_id(ticket_payload.user_id)
     if user is None:
         raise Unauthenticated("account no longer exists")
+    if user.status != USER_ACTIVE:
+        raise Unauthenticated("account is not active")
     if not auth.has_permission(user, "task.read"):
-        raise Forbidden("token lacks task.read")
+        raise Forbidden("ticket lacks task.read")
 
     async def stream() -> AsyncIterator[str]:
         last_log_id = 0

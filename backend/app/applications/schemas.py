@@ -155,7 +155,7 @@ class AppEnvironmentCreate(BaseModel):
     def _health_is_an_acceptable_target(cls, v: str) -> str:
         cleaned = v.strip()
         if cleaned:
-            check_url(cleaned, label="health_url")
+            check_url(cleaned, label="health_url", purpose="health")
         return cleaned
 
     @model_validator(mode="after")

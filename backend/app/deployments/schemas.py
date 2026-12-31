@@ -12,7 +12,7 @@ from __future__ import annotations
 import datetime as dt
 
 from pydantic import BaseModel, Field, field_validator
-from shared.actions.builtin import check_release_id, check_url
+from shared.actions.builtin import check_artifact_url, check_release_id
 from shared.deploy_plan import check_module_name
 from shared.redaction import redact_text
 
@@ -78,7 +78,7 @@ class DeployCreate(BaseModel):
     @field_validator("artifact_url")
     @classmethod
     def _source_is_acceptable(cls, v: str) -> str:
-        check_url(v, label="artifact_url")
+        check_artifact_url(v, label="artifact_url")
         return v
 
     @field_validator("module_name")
