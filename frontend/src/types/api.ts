@@ -263,7 +263,7 @@ export interface RunResolveOut {
 export interface CredentialOut {
   id: number
   name: string
-  kind: 'ssh_key' | 'ssh_password' | 'sudo_password'
+  kind: 'ssh_key' | 'ssh_password' | 'sudo_password' | 'env_file'
   description: string
   status: 'active' | 'retired'
   secret_ref: string

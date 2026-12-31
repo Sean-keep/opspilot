@@ -217,20 +217,57 @@ def _normalise(name: str) -> str:
     return lowered
 
 
+_SYSTEMD_ESCAPE_RE = re.compile(r"\\x([0-9a-f]{2})")
+
+
+def _unescape_systemd(name: str) -> str:
+    """Undo systemd unit-name escaping (``opspilot\\x2dapi`` → ``opspilot-api``).
+
+    Discovery can surface the escaped form of a unit; judging the escaped
+    spelling against the critical list would let ``opspilot\\x2dapi``
+    walk past the ``opspilot-`` prefix rule.
+    """
+    return _SYSTEMD_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), name)
+
+
+def _critical_candidates(name: str) -> set[str]:
+    """Every spelling of *name* the critical list must be judged against.
+
+    The plain name, its systemd-unescaped form, the template base of an
+    instance unit (``postgresql@14-main`` → ``postgresql``), and — for
+    Supervisor ``group:program`` — the program part. Without the instance
+    base, ``postgresql@14-main.service`` was operable while
+    ``postgresql.service`` was protected.
+    """
+    normalised = _normalise(name)
+    seeds = {normalised, _unescape_systemd(normalised)}
+    candidates: set[str] = set()
+    for seed in seeds:
+        candidates.add(seed)
+        candidates.add(seed.rsplit(":", 1)[-1])  # supervisor group:program
+        for part in (seed, seed.rsplit(":", 1)[-1]):
+            if "@" in part:
+                candidates.add(part.split("@", 1)[0])
+    return candidates
+
+
 def is_critical(name: str, *, allow_critical: frozenset[str] = frozenset()) -> bool:
     """True when *name* is on the never-operate list and not allowlisted.
 
     The allowlist is exact normalised names only — an operator who wants
-    to restart redis writes ``redis-server`` (or ``redis-server.service``),
-    and that unlocks exactly that service, nothing else.
+    to restart one PostgreSQL instance writes
+    ``postgresql@14-main.service`` and that unlocks exactly that instance,
+    not its siblings. Judging, by contrast, expands instance/escaped
+    spellings (see :func:`_critical_candidates`) so a critical service
+    cannot be reached under a variant name.
     """
     normalised = _normalise(name)
     if normalised in {_normalise(entry) for entry in allow_critical}:
         return False
-    # Supervisor group programs arrive as ``group:name``; judge the
-    # program part (and the whole string, in case the group is critical).
-    candidates = {normalised, normalised.rsplit(":", 1)[-1]}
+    candidates = _critical_candidates(name)
     if candidates & CRITICAL_SERVICE_NAMES:
+        return True
+    if "opspilot" in candidates:
         return True
     return any(
         candidate.startswith(prefix)
@@ -252,7 +289,15 @@ def validate_target(source: str, name: str) -> str:
             raise OpsActionRefused(f"systemd 单元名不合法, 拒绝操作: {name!r}", code="invalid")
         return name
     if source == "supervisor":
-        if not _PROGRAM_RE.match(name) or _normalise(name) in {"all", "*"} or name.endswith(":"):
+        # ``group:all`` / ``group:*`` operate on the whole group in one
+        # click — the same widening as bare ``all``, so refuse them too.
+        program = name.rsplit(":", 1)[-1].lower()
+        if (
+            not _PROGRAM_RE.match(name)
+            or _normalise(name) in {"all", "*"}
+            or program in {"all", "*"}
+            or name.endswith(":")
+        ):
             raise OpsActionRefused(
                 f"Supervisor 程序名不合法, 拒绝操作: {name!r}", code="invalid"
             )

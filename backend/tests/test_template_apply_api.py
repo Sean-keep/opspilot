@@ -102,6 +102,26 @@ def _seed(
     return row.id
 
 
+def _seed_bundle(db: Session) -> str:
+    """An active env_file bundle — the only kind config_ref may name."""
+    from backend.app.credentials.models import Credential
+
+    row = Credential(
+        name="cfg-bundle",
+        kind="env_file",
+        description="",
+        status="active",
+        secret_ref="",
+        payload_encrypted="Z0FBQUFBQm4",
+        fingerprint="",
+    )
+    db.add(row)
+    db.flush()
+    row.secret_ref = f"cred:{row.id}"
+    db.commit()
+    return row.secret_ref
+
+
 def _publish(db: Session, name: str, version: str) -> None:
     """Walk a version up to ``PUBLISHED`` — the only state apply accepts.
 
@@ -305,13 +325,14 @@ def test_the_body_carries_the_approved_spec_and_inputs(
 ) -> None:
     template_id = _seed(db, inputs_schema=SECRET_AWARE_SCHEMA)
     _publish(db, "demo", "1.0.0")
+    bundle_ref = _seed_bundle(db)
 
     resp = _apply(
         client,
         template_id,
         admin_headers,
         inputs={"app_user": "billing"},
-        config_ref="cred:cfg-1",
+        config_ref=bundle_ref,
     )
     assert resp.status_code == 202, resp.text
 
@@ -322,7 +343,7 @@ def test_the_body_carries_the_approved_spec_and_inputs(
     assert len(body["template"]["checksum"]) == 64
     assert body["spec"]["steps"][0]["action"] == "system.check_os"
     assert body["inputs"] == {"app_user": "billing"}
-    assert body["config_ref"] == "cred:cfg-1"
+    assert body["config_ref"] == bundle_ref
     assert body["inputs_schema"]["properties"]["db_password"]["x-secret"] is True
 
 
@@ -416,7 +437,8 @@ def test_the_apply_is_audited(
     template_id = _seed(db)
     _publish(db, "demo", "1.0.0")
 
-    resp = _apply(client, template_id, admin_headers, config_ref="cred:cfg-1")
+    bundle_ref = _seed_bundle(db)
+    resp = _apply(client, template_id, admin_headers, config_ref=bundle_ref)
     assert resp.status_code == 202, resp.text
 
     rows = db.query(AuditLog).filter(AuditLog.action == "template.apply").all()
@@ -424,7 +446,7 @@ def test_the_apply_is_audited(
     assert rows[0].target_id == "demo@1.0.0"
     assert rows[0].task_id == resp.json()["id"]
     snapshot = rows[0].snapshot or {}
-    assert snapshot.get("config_ref") == "cred:cfg-1"
+    assert snapshot.get("config_ref") == bundle_ref
     assert snapshot.get("targets") == [1]
     assert len(snapshot.get("checksum", "")) == 64
 

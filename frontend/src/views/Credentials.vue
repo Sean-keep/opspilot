@@ -146,6 +146,8 @@ function kindLabel(kind: string): string {
       return 'SSH 密码'
     case 'sudo_password':
       return 'sudo 密码'
+    case 'env_file':
+      return '配置包（JSON）'
     default:
       return kind
   }
@@ -193,6 +195,7 @@ onMounted(() => void load())
             <option value="ssh_key">SSH 私钥</option>
             <option value="ssh_password">SSH 密码</option>
             <option value="sudo_password">sudo 密码</option>
+            <option value="env_file">配置包（JSON，供 config_ref 引用）</option>
           </select>
         </label>
         <label class="field field-wide">
@@ -200,14 +203,22 @@ onMounted(() => void load())
           <input v-model="form.description" class="field-input" maxlength="4000" />
         </label>
         <label class="field field-wide">
-          <span class="field-label">{{ form.kind === 'ssh_key' ? '私钥内容' : '密码' }}</span>
+          <span class="field-label">{{
+            form.kind === 'ssh_key' ? '私钥内容' : form.kind === 'env_file' ? '配置 JSON' : '密码'
+          }}</span>
           <textarea
             v-model="form.secret"
             class="field-input field-secret"
             rows="5"
             required
             autocomplete="off"
-            :placeholder="form.kind === 'ssh_key' ? '-----BEGIN OPENSSH PRIVATE KEY-----' : ''"
+            :placeholder="
+              form.kind === 'ssh_key'
+                ? '-----BEGIN OPENSSH PRIVATE KEY-----'
+                : form.kind === 'env_file'
+                  ? '{&quot;DB_PASS&quot;: &quot;…&quot;}'
+                  : ''
+            "
           />
           <span class="field-note">写入后不会再次显示，请自行妥善保管原件。</span>
         </label>

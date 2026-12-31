@@ -57,6 +57,14 @@ from backend.app.core.errors import (
     InvalidStateTransition as ApiInvalidStateTransition,
 )
 from backend.app.core.logging import get_logger
+from backend.app.deployments.models import (
+    DEPLOY_CANCELLED,
+    DEPLOY_FAILED,
+    DEPLOY_PENDING,
+    DEPLOY_SUCCEEDED,
+    DEPLOYMENT_TERMINAL,
+    Deployment,
+)
 
 log = get_logger(__name__)
 
@@ -333,6 +341,58 @@ class TaskService:
         return task, True
 
     # ------------------------------------------------------------------
+    # Deployment-record sync
+    #
+    # A deployment record is the environment mutex: while it is PENDING or
+    # RUNNING, no other deployment for that environment may start. Every
+    # task-level transition that ends or re-opens the work must therefore
+    # move the record with it, or the environment stays blocked forever
+    # (cancel) / unblocked while work runs again (retry).
+    # ------------------------------------------------------------------
+    def _deployments_for(self, task_id: int) -> list[Deployment]:
+        return list(
+            self.session.execute(
+                select(Deployment).where(Deployment.task_id == task_id)
+            ).scalars()
+        )
+
+    def _settle_deployments_if_done(self, task_id: int) -> None:
+        """Terminal deployment status once every run is settled.
+
+        UNKNOWN runs block settling: a human verdict is still owed, and
+        the environment must stay blocked until it lands.
+        """
+        runs = self.runs_for(task_id)
+        statuses = [r.status for r in runs]
+        if not statuses or any(
+            s not in {RUN_SUCCESS, RUN_FAILED, RUN_CANCELLED} for s in statuses
+        ):
+            return
+        if all(s == RUN_SUCCESS for s in statuses):
+            final = DEPLOY_SUCCEEDED
+        elif any(s == RUN_FAILED for s in statuses):
+            final = DEPLOY_FAILED
+        else:
+            final = DEPLOY_CANCELLED
+        now = utcnow()
+        for record in self._deployments_for(task_id):
+            if record.status in DEPLOYMENT_TERMINAL:
+                continue
+            record.status = final
+            record.finished_at = now
+
+    def _reopen_deployments(self, task_id: int) -> None:
+        """A retry re-opens the record so the environment is blocked again
+        while the new attempt runs, instead of the record sitting at its
+        old terminal status (which would admit a concurrent deploy)."""
+        for record in self._deployments_for(task_id):
+            if record.status == DEPLOY_PENDING:
+                continue
+            record.status = DEPLOY_PENDING
+            record.finished_at = None
+            record.error_detail = ""
+
+    # ------------------------------------------------------------------
     # Cancel
     # ------------------------------------------------------------------
     def cancel(
@@ -384,6 +444,11 @@ class TaskService:
                 _guard(ensure_run_transition, run.status, RUN_CANCELLING)
                 run.status = RUN_CANCELLING
 
+        # If every run is already settled (the common "cancel a queued
+        # task" case), the deployment record settles with it — otherwise
+        # it stays PENDING and blocks the environment forever.
+        self._settle_deployments_if_done(task_id)
+
         self.session.add(
             OutboxEvent(
                 topic="task.cancel_requested",
@@ -391,6 +456,13 @@ class TaskService:
             )
         )
         self.session.commit()
+
+        # Converge now if nothing is left in flight: a task whose runs
+        # all cancelled above must reach CANCELLED, not sit in CANCELLING
+        # waiting for a worker that will never pick it up. With runs
+        # still active this folds back to CANCELLING, unchanged.
+        recompute_task_status(self.session, task_id=task_id)
+        self.session.refresh(task)
 
         write_audit(
             "task.cancel",
@@ -452,7 +524,15 @@ class TaskService:
                     "POST /task-runs/{id}/resolve before it can be retried",
                     code="run_unknown_needs_resolution",
                 )
-            if run.status == RUN_SUCCESS and not wanted:
+            if run.status == RUN_SUCCESS:
+                if wanted:
+                    # Explicitly naming a succeeded run must not re-run
+                    # it: SUCCESS is a hard terminal, submit a new task.
+                    raise Conflict(
+                        f"run {run.id} already succeeded; a successful run "
+                        "cannot be retried",
+                        code="run_already_succeeded",
+                    )
                 continue
             candidates.append(run)
 
@@ -476,6 +556,12 @@ class TaskService:
         task.status = TASK_QUEUED
         task.finished_at = None
         task.queued_at = now
+        # A retry is a fresh instruction to run. Leaving the old cancel
+        # flag set made the worker cancel the new attempt at its first
+        # step boundary, every time.
+        task.cancel_requested_at = None
+        task.cancel_requested_by = ""
+        self._reopen_deployments(task_id)
 
         self.session.add(
             OutboxEvent(
@@ -554,12 +640,29 @@ class TaskService:
             run.finished_at = None
             run.started_at = None
             run.error_detail = ""
+            # Same fresh-instruction rule as retry(): clear any stale
+            # cancel flag (or the new attempt cancels itself), put the
+            # task back in the queue, and re-open the deployment record
+            # so the environment is blocked while it runs again. The task
+            # may sit in CANCELLING/FAILED/etc.; this is the human
+            # re-open path, so the status is set directly rather than
+            # routed through the automatic transition table.
+            task = self.get(run.task_id)
+            task.status = TASK_QUEUED
+            task.finished_at = None
+            task.queued_at = now
+            task.cancel_requested_at = None
+            task.cancel_requested_by = ""
+            self._reopen_deployments(run.task_id)
             self.session.add(
                 OutboxEvent(
                     topic="task.created",
                     payload_json={"task_id": run.task_id, "kind": "retry", "run_id": run.id},
                 )
             )
+
+        if verdict != "retry":
+            self._settle_deployments_if_done(run.task_id)
 
         run.recovery_note = note[:8000]
         run.lease_owner = ""

@@ -57,6 +57,7 @@ def test_worker_only_imports_shared_and_itself() -> None:
         "socket",
         "sys",
         "tempfile",
+        "threading",  # lease heartbeat thread in worker.runner
         "time",
         "typing",
         "uuid",

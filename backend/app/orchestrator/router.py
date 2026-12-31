@@ -37,6 +37,7 @@ from backend.app.core.security import (
     create_sse_ticket,
     decode_sse_ticket,
 )
+from backend.app.credentials.service import CredentialService
 from backend.app.deployments.schemas import DeployCreate, RollbackCreate
 from backend.app.deployments.service import DeploymentService
 from backend.app.inventory.models import SERVER_ACTIVE, Server
@@ -114,6 +115,58 @@ def _require_kind_permission(service: TaskService, user: User, kind: str) -> Non
         )
     if not AuthService(service.session).has_permission(user, permission):
         raise Forbidden(f"submitting a {kind!r} task needs {permission!r}")
+
+
+#: Replaying a task (retry, or resolve with any verdict) re-executes or
+#: rules on the original work, so it needs the same dedicated permission
+#: submitting that kind needed — ``task.retry``/``task.resolve`` alone
+#: must not replay someone else's middleware template, deployment, or
+#: ops operate job. Unlike submission, ops.action/ops.logs *are*
+#: replayable kinds here, gated by ops.operate/ops.logs respectively.
+REPLAY_PERMISSIONS: dict[str, str] = {
+    **KIND_PERMISSIONS,
+    "ops.action": "ops.operate",
+    "ops.logs": "ops.logs",
+}
+
+
+def _require_replay_permission(service: TaskService, user: User, task: Any) -> None:
+    """Gate retry/resolve on the task kind's dedicated permission.
+
+    Ownership is not a substitute: the original requester whose
+    ``template.apply``/``middleware.install`` was revoked must not replay
+    their own old task either, and a colleague holding the dedicated
+    permission may still retry after a shift handover. A template in a
+    middleware category needs ``middleware.install`` on top, exactly as
+    at submit time, and a ``config_ref`` carried by the task is
+    re-validated so an old task cannot keep borrowing a bundle that has
+    since been retired or was never an env_file bundle.
+    """
+    permission = REPLAY_PERMISSIONS.get(task.kind)
+    if permission is None:
+        raise Forbidden(f"replaying a {task.kind!r} task is not permitted")
+    auth = AuthService(service.session)
+    if not auth.has_permission(user, permission):
+        raise Forbidden(f"replaying a {task.kind!r} task needs {permission!r}")
+    if task.kind == "template.apply":
+        params = dict(task.params_json or {})
+        template_ref = params.get("template") or {}
+        name = template_ref.get("name") if isinstance(template_ref, dict) else None
+        template = CatalogService(service.session).get_by_name(name) if name else None
+        # Unknown template: fail closed — the worker re-verifies the
+        # body against the catalog anyway, so it could not run.
+        if (template is None or template.category in _MIDDLEWARE_CATEGORIES) and (
+            not auth.has_permission(user, "middleware.install")
+        ):
+            raise Forbidden(
+                "replaying this template.apply task needs "
+                "'middleware.install' as well as 'template.apply'"
+            )
+    params = dict(task.params_json or {})
+    if params.get("config_ref"):
+        CredentialService(service.session).require_config_ref(
+            str(params.get("config_ref") or "")
+        )
 
 
 def _require_active_targets(service: TaskService, server_ids: list[int]) -> None:
@@ -233,6 +286,7 @@ def _rebuild_template_params(
     if not isinstance(inputs, dict) or not isinstance(config_ref, str):
         raise ValidationError("template.apply inputs must be an object, config_ref a string")
 
+    CredentialService(service.session).require_config_ref(config_ref)
     catalog = CatalogService(service.session)
     template = catalog.get_by_name(name)
     if template is None:
@@ -381,7 +435,10 @@ def retry_task(
     """Re-open finished runs as a new attempt.
 
     Runs in ``UNKNOWN`` are refused: they need a per-run human verdict first.
+    Replaying needs the kind's dedicated permission on top of
+    ``task.retry`` (see :func:`_require_replay_permission`).
     """
+    _require_replay_permission(service, user, service.get(task_id))
     task = service.retry(
         task_id,
         actor_id=user.id,
@@ -444,7 +501,11 @@ def resolve_run(
 
     This is the **only** endpoint that can move a run out of ``UNKNOWN``, and
     it always takes a human verdict plus a reason. There is no bulk form.
+    Ruling on (and especially re-running) the work needs the kind's
+    dedicated permission on top of ``task.resolve``.
     """
+    existing = service.require_run(run_id)
+    _require_replay_permission(service, user, service.get(existing.task_id))
     run = service.resolve_run(
         run_id,
         actor_id=user.id,

@@ -24,6 +24,7 @@ from backend.app.applications.schemas import (
     ApplicationUpdate,
 )
 from backend.app.core.errors import Conflict, NotFound
+from backend.app.credentials.service import CredentialService
 
 __all__ = ["ApplicationService"]
 
@@ -123,6 +124,9 @@ class ApplicationService:
                 f"application {application_id} already has an environment {payload.name!r}"
             )
 
+        # The environment's config_ref is what deployments borrow secrets
+        # through; it must be an active env_file bundle, not any cred:<id>.
+        CredentialService(self.db).require_config_ref(payload.config_ref)
         row = AppEnvironment(application_id=application_id, **payload.model_dump())
         self.db.add(row)
         self.db.flush()
@@ -132,6 +136,8 @@ class ApplicationService:
         self, environment_id: int, payload: AppEnvironmentUpdate
     ) -> AppEnvironment:
         row = self.require_environment_by_id(environment_id)
+        if payload.config_ref is not None:
+            CredentialService(self.db).require_config_ref(payload.config_ref)
         for field, value in payload.model_dump(exclude_unset=True).items():
             setattr(row, field, value)
         self.db.flush()
