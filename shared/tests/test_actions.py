@@ -1416,7 +1416,12 @@ def test_redis_precheck_never_writes_an_existing_config() -> None:
     [
         "http://169.254.169.254/latest/meta-data/",
         "http://metadata.google.internal/computeMetadata/v1/",
-        "http://[::1]:8080/",
+        # Mapped/NAT64 spellings of the metadata address are the same target.
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[64:ff9b::a9fe:a9fe]/latest/meta-data/",
+        # Private IPv6 is not loopback; [::1] itself is allowed (dual-stack
+        # health loopback, covered in test_remaining_p1).
+        "http://[fd00::1]:8080/",
         "file:///etc/passwd",
         "http://user:pass@example.com/",
         "http://example.com:22/",

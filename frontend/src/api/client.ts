@@ -56,7 +56,12 @@ export interface RequestOptions {
   /** Value for the Idempotency-Key header (task creation). */
   idempotencyKey?: string
   signal?: AbortSignal
+  /** Abort after this many ms (default 30s). 0 disables the timeout. */
+  timeoutMs?: number
 }
+
+/** Default request timeout: a hung connection must not hang the page. */
+export const DEFAULT_TIMEOUT_MS = 30_000
 
 async function parseErrorBody(response: Response): Promise<ApiErrorBody> {
   try {
@@ -99,21 +104,48 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   }
 
   let response: Response
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const controller = new AbortController()
+  let timedOut = false
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, timeoutMs)
+      : undefined
+  const onCallerAbort = () => controller.abort()
+  if (options.signal) {
+    if (options.signal.aborted) {
+      controller.abort()
+    } else {
+      options.signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+  }
   try {
     const init: RequestInit = {
       method: options.method ?? 'GET',
       headers,
       credentials: 'same-origin',
+      signal: controller.signal,
     }
     if (body !== undefined) {
       init.body = body
     }
-    if (options.signal) {
-      init.signal = options.signal
-    }
     response = await fetch(path, init)
   } catch (cause) {
+    if (timedOut) {
+      throw new NetworkError(
+        `request timed out after ${Math.round(timeoutMs / 1000)}s`,
+        { cause },
+      )
+    }
     throw new NetworkError('network request failed', { cause })
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+    options.signal?.removeEventListener('abort', onCallerAbort)
   }
 
   if (!response.ok) {

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import ForeignKey, Index, String
+from sqlalchemy import Computed, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.db.base import Base, BigIntPk, TimestampMixin, UTCDateTime
@@ -68,6 +68,12 @@ class Deployment(Base, TimestampMixin):
         Index("ix_ops_deployments_environment_id_id", "environment_id", "id"),
         Index("ix_ops_deployments_application_id_id", "application_id", "id"),
         Index("ix_ops_deployments_status_id", "status", "id"),
+        # The environment mutex, enforced by the database: at most one
+        # PENDING/RUNNING deployment per environment (NULLs never collide,
+        # so terminal history is unlimited). Migration 0010.
+        UniqueConstraint(
+            "active_environment_id", name="uq_ops_deployments_active_environment"
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigIntPk, primary_key=True, autoincrement=True)
@@ -84,6 +90,19 @@ class Deployment(Base, TimestampMixin):
 
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default=KIND_DEPLOY)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default=DEPLOY_PENDING)
+
+    #: Generated: ``environment_id`` while PENDING/RUNNING, else NULL.
+    #: The unique key on it is the one-live-deployment-per-environment
+    #: mutex; check-then-insert in the service is only the friendly error.
+    active_environment_id: Mapped[int | None] = mapped_column(
+        BigIntPk,
+        Computed(
+            "CASE WHEN status IN ('PENDING', 'RUNNING') "
+            "THEN environment_id ELSE NULL END",
+            persisted=True,
+        ),
+        nullable=True,
+    )
 
     #: What the operator asked for — a tag, a commit, a build number. Refused
     #: when it is ``latest`` and the environment is production: a mutable alias

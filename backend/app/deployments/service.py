@@ -14,13 +14,21 @@ environment's ``config_ref``; the worker resolves it at execution time, exactly
 as it resolves the SSH private key. The API never holds a plaintext config
 value, so there is no window in which one could leak into a log.
 
-Two invariants the database does not enforce and this module does:
+Two invariants this module holds:
 
 **One live deployment per application environment.** §10 is explicit about the
 mutex. A second submit while one is pending or running is refused with a
-conflict, not queued behind it. The check is advisory under concurrency — two
-requests that pass it at the same instant can both insert — so the worker's
-per-environment behaviour is still the last line of defence.
+conflict, not queued behind it. The advisory check below gives the friendly
+error; the database enforces it under concurrency via the generated
+``active_environment_id`` column + unique key (migration 0010), and a
+constraint collision at flush/commit is translated back into the same 409.
+
+**The environment's ``config_ref`` bundle is borrowed by the actor.**
+Deploying renders the bundle's secrets onto the target host, so the actor
+must own / be granted the bundle (or be privileged) — exactly the
+``require_config_ref`` gate every other borrowing path applies. Without it
+an operator could point a self-chosen artifact at someone else's
+environment and read the rendered secrets off their own machine.
 
 **A rollback is a new deployment, never an edit.** It targets the release the
 record says was live before, and it carries ``rollback_of`` so the undo is
@@ -38,13 +46,16 @@ from typing import Any
 
 from shared import deploy_plan as plan
 from shared.deploy_plan import DeployInputs
+from shared.task_protocol.models import ApiIdempotency, Task
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.applications.schemas import RESERVED_APP_NAMES
 from backend.app.applications.service import ApplicationService
 from backend.app.audit.service import RESULT_SUCCESS, write_audit
 from backend.app.core.errors import Conflict, NotFound, ValidationError
+from backend.app.credentials.service import CredentialService
 from backend.app.deployments.models import (
     DEPLOY_SUCCEEDED,
     DEPLOYMENT_TERMINAL,
@@ -130,10 +141,18 @@ class DeploymentService:
         *,
         actor_id: int | None,
         actor_name: str,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
         idempotency_key: str = "",
     ) -> tuple[Deployment, bool]:
         app = self.apps.require(application_id)
         env = self.apps.require_environment(application_id, payload.environment)
+        # Before the busy check: a caller who may not borrow the bundle
+        # must not learn whether the environment is busy, and must never
+        # get a deployment row recorded.
+        CredentialService(self.db).require_config_ref(
+            env.config_ref or "", actor_id=actor_id,
+            actor_permissions=actor_permissions,
+        )
 
         self._refuse_if_busy(env.id)
 
@@ -177,6 +196,7 @@ class DeploymentService:
         *,
         actor_id: int | None,
         actor_name: str,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
         idempotency_key: str = "",
     ) -> tuple[Deployment, bool]:
         if not payload.confirm:
@@ -205,6 +225,11 @@ class DeploymentService:
 
         app = self.apps.require(target.application_id)
         env = self.apps.require_environment_by_id(target.environment_id)
+        # A rollback re-renders the same bundle; same borrow gate as create.
+        CredentialService(self.db).require_config_ref(
+            env.config_ref or "", actor_id=actor_id,
+            actor_permissions=actor_permissions,
+        )
         self._refuse_if_busy(env.id)
 
         # A rollback rewrites the env file too (APP_RELEASE moves), so it has to
@@ -358,9 +383,14 @@ class DeploymentService:
         if not targets:
             raise ValidationError("a deployment needs at least one target server")
 
+        # Capture plain ids now: after a failed flush the ORM objects
+        # are expired and touching env.id would raise PendingRollback
+        # instead of the intended 409.
+        application_id = int(app.id)
+        environment_id = int(env.id)
         record = Deployment(
-            application_id=app.id,
-            environment_id=env.id,
+            application_id=application_id,
+            environment_id=environment_id,
             kind=kind,
             release_version=inputs.release_version,
             release_id=inputs.release_id,
@@ -371,7 +401,13 @@ class DeploymentService:
             requested_by=actor_name or "",
         )
         self.db.add(record)
-        self.db.flush()
+        try:
+            # The generated active_environment_id unique key is the real
+            # mutex: a concurrent submit that won the race surfaces here
+            # (or at commit), not as two live deployments.
+            self.db.flush()
+        except IntegrityError as exc:
+            return self._integrity_conflict(environment_id, idempotency_key, exc)
 
         task_params: dict[str, Any] = {
             "deployment_id": record.id,
@@ -385,15 +421,18 @@ class DeploymentService:
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
 
-        task, created = self.tasks.create(
-            kind="app.rollback" if kind == KIND_ROLLBACK else "app.deploy",
-            title=f"{kind.lower()} {app.name} {inputs.release_id} -> {env.name}",
-            params=task_params,
-            server_ids=list(targets),
-            actor_id=actor_id,
-            actor_name=actor_name,
-            idempotency_key=idempotency_key,
-        )
+        try:
+            task, created = self.tasks.create(
+                kind="app.rollback" if kind == KIND_ROLLBACK else "app.deploy",
+                title=f"{kind.lower()} {app.name} {inputs.release_id} -> {env.name}",
+                params=task_params,
+                server_ids=list(targets),
+                actor_id=actor_id,
+                actor_name=actor_name,
+                idempotency_key=idempotency_key,
+            )
+        except IntegrityError as exc:
+            return self._integrity_conflict(environment_id, idempotency_key, exc)
         if not created:
             # The key already landed. Discard the record we just staged and hand
             # back the one the original request produced.
@@ -406,7 +445,10 @@ class DeploymentService:
             return existing, False
 
         record.task_id = task.id
-        self.db.commit()
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            return self._integrity_conflict(environment_id, idempotency_key, exc)
 
         write_audit(
             "deployment.rollback" if kind == KIND_ROLLBACK else "deployment.create",
@@ -430,3 +472,45 @@ class DeploymentService:
     def _find_by_task(self, task_id: int) -> Deployment | None:
         stmt = select(Deployment).where(Deployment.task_id == task_id).limit(1)
         return self.db.scalars(stmt).first()
+
+    def _integrity_conflict(
+        self, environment_id: int, idempotency_key: str, exc: IntegrityError
+    ) -> tuple[Deployment, bool]:
+        """Translate a constraint collision into replay-or-409.
+
+        Two races land here: the active-environment unique key (another
+        deployment won) and the idempotency keys (the same request won).
+        The second is a replay — hand back the winner's record. The
+        first is a plain busy-environment conflict. Never a 500.
+        """
+        self.db.rollback()
+        if idempotency_key:
+            existing = self._find_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return existing, False
+        raise Conflict(
+            f"environment {environment_id} already has an active deployment; "
+            "wait for it to finish"
+        ) from exc
+
+    def _find_by_idempotency_key(self, idempotency_key: str) -> Deployment | None:
+        key = idempotency_key.strip()
+        if not key:
+            return None
+        task_id: int | None = None
+        row = self.db.scalar(
+            select(ApiIdempotency).where(
+                ApiIdempotency.idempotency_key == key,
+            ).limit(1)
+        )
+        if row is not None:
+            body = row.response_body or {}
+            if body.get("id") is not None:
+                task_id = int(body["id"])
+        if task_id is None:
+            task_id = self.db.scalar(
+                select(Task.id).where(Task.idempotency_key == key).limit(1)
+            )
+        if task_id is None:
+            return None
+        return self._find_by_task(int(task_id))

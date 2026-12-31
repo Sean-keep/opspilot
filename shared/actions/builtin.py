@@ -176,7 +176,57 @@ _BLOCKED_HOST_RANGES = (
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("fe80::/10"),
+    # Local-use NAT64 (RFC 8215): embedding format is deployment-defined,
+    # so the whole prefix is refused rather than guessed at.
+    ipaddress.ip_network("64:ff9b:1::/48"),
 )
+
+#: Well-known NAT64 prefix (RFC 6052): last 32 bits are the IPv4 target.
+_NAT64_WKP = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _normalize_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Unwrap IPv6 forms that embed an IPv4 target.
+
+    ``::ffff:169.254.169.254`` (IPv4-mapped) and ``64:ff9b::a9fe:a9fe``
+    (NAT64) both reach the metadata address, but neither is in the
+    blocked IPv4 ranges as an IPv6 object — and the NAT64 form even
+    reports ``is_global``. Judge the embedded IPv4 instead. 6to4
+    (``2002::/16``) embeds its relay IPv4 the same way.
+    """
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        if addr in _NAT64_WKP:
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if addr.sixtofour is not None:
+            return addr.sixtofour
+    return addr
+
+
+def _health_loopback_allowed(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    cidrs: tuple[str, ...],
+) -> bool:
+    """Dual-stack loopback equivalence for health probes.
+
+    A name answering both 127.0.0.1 and ::1 (or a literal [::1] health
+    URL) must not be refused just because the configured CIDRs spell
+    loopback in one family. If any configured CIDR is a loopback
+    network, loopback in either family is allowed.
+    """
+    if not addr.is_loopback:
+        return False
+    for cidr in cidrs:
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            continue
+        if net.network_address.is_loopback:
+            return True
+    return False
 
 _HOSTNAME_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
@@ -323,10 +373,18 @@ def check_url(
             raise ValueError(f"{label} has an invalid host {host!r}")
         return url
 
-    if any(addr in net for net in _BLOCKED_HOST_RANGES) or addr.is_link_local \
-            or addr.is_multicast or addr.is_unspecified:
+    # Judge the embedded IPv4 for mapped/NAT64/6to4 spellings, and the
+    # raw address for the IPv6-only blocked ranges.
+    judged = _normalize_ip(addr)
+    if (
+        any(addr in net for net in _BLOCKED_HOST_RANGES)
+        or any(judged in net for net in _BLOCKED_HOST_RANGES)
+        or judged.is_link_local
+        or judged.is_multicast
+        or judged.is_unspecified
+    ):
         raise ValueError(f"{label} host {host} is in a blocked range")
-    if addr.is_global:
+    if judged.is_global:
         return url
     # Non-global literal (private / loopback / reserved) from here.
     if purpose == "artifact":
@@ -340,9 +398,11 @@ def check_url(
         cidrs = allowed_cidrs
         if cidrs is None:
             cidrs = get_settings().healthcheck_cidrs()
+        if _health_loopback_allowed(judged, cidrs):
+            return url
         for cidr in cidrs:
             try:
-                if addr in ipaddress.ip_network(cidr, strict=False):
+                if judged in ipaddress.ip_network(cidr, strict=False):
                     return url
             except ValueError:
                 continue
@@ -405,24 +465,44 @@ def check_resolved_addresses(
             addr = ipaddress.ip_address(raw.strip())
         except ValueError as exc:
             raise ValueError(f"host {host!r} resolved to invalid address {raw!r}") from exc
+        # Mapped/NAT64/6to4 answers embed the real IPv4 target; judge
+        # that, not the IPv6 wrapper (which can look global).
+        judged = _normalize_ip(addr)
         if (
             any(addr in net for net in _BLOCKED_HOST_RANGES)
-            or addr.is_link_local or addr.is_multicast or addr.is_unspecified
+            or any(judged in net for net in _BLOCKED_HOST_RANGES)
+            or judged.is_link_local or judged.is_multicast or judged.is_unspecified
         ):
             raise ValueError(f"host {host!r} resolves to blocked address {addr}")
-        if addr.is_global:
+        if judged.is_global:
             continue
         if purpose == "artifact" and exact_allowlisted:
             continue
-        if purpose == "health" and cidrs and any(
-            addr in ipaddress.ip_network(c, strict=False)
-            for c in cidrs if _valid_cidr(c)
+        if purpose == "health" and cidrs and (
+            _health_loopback_allowed(judged, cidrs)
+            or any(
+                judged in ipaddress.ip_network(c, strict=False)
+                for c in cidrs if _valid_cidr(c)
+            )
         ):
             continue
         raise ValueError(
             f"host {host!r} resolves to non-public address {addr}; refusing "
             "(DNS rebinding guard)"
         )
+    if purpose == "health":
+        # Dual-stack loopback: pin the IPv4 answer when present — the
+        # service commonly listens on 127.0.0.1 only, and pinning ::1
+        # first would fail a healthy check.
+        for raw in addresses:
+            try:
+                if isinstance(
+                    _normalize_ip(ipaddress.ip_address(raw.strip())),
+                    ipaddress.IPv4Address,
+                ):
+                    return raw.strip()
+            except ValueError:
+                continue
     return addresses[0].strip()
 
 

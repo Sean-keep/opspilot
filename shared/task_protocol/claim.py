@@ -17,7 +17,7 @@ This module owns no SSH and no process lifecycle. It takes a
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -228,33 +228,43 @@ def renew_leases(
     owner: str,
     run_ids: Sequence[int],
     lease_seconds: int,
+    attempts: Mapping[int, int] | None = None,
 ) -> int:
     """Heartbeat: push the lease out and confirm we still hold these runs.
 
     Returns how many rows we actually renewed. A drop means another worker's
     recovery pass took the run away — the caller must stop working on it.
+
+    ``attempts`` fences per run: a zombie heartbeat from attempt N must
+    not renew (or confirm) attempt N+1 after a human retry, even when the
+    same worker_id re-claimed the run. Callers that know their attempt
+    pass it; the scheduler's post-execution sweep does not.
     """
     if not run_ids:
         return 0
     now = utcnow()
-    result = session.execute(
-        update(TaskRun)
-        .where(
-            TaskRun.id.in_(list(run_ids)),
+    renewed = 0
+    for run_id in run_ids:
+        conditions = [
+            TaskRun.id == run_id,
             TaskRun.lease_owner == owner,
             # Fencing: a terminal run must never be resurrected by a stale
             # heartbeat, even if its lease_owner was never cleared.
             TaskRun.status.in_(sorted(RUN_ACTIVE)),
+        ]
+        if attempts is not None and run_id in attempts:
+            conditions.append(TaskRun.attempt == attempts[run_id])
+        result = session.execute(
+            update(TaskRun)
+            .where(*conditions)
+            .values(
+                heartbeat_at=now,
+                lease_expires_at=now + dt.timedelta(seconds=lease_seconds),
+            )
         )
-        .values(
-            heartbeat_at=now,
-            lease_expires_at=now + dt.timedelta(seconds=lease_seconds),
-        )
-    )
+        renewed += int(cast("CursorResult[Any]", result).rowcount or 0)
     session.commit()
-    # DML returns a CursorResult at runtime; the plain `Result` stub has no
-    # rowcount, so the cast is for the type checker only.
-    return int(cast("CursorResult[Any]", result).rowcount or 0)
+    return renewed
 
 
 def release_run(
@@ -264,6 +274,7 @@ def release_run(
     owner: str,
     status: str,
     detail: str = "",
+    attempt: int | None = None,
 ) -> bool:
     """Finish a run we hold: write the terminal status and drop the lease.
 
@@ -272,6 +283,8 @@ def release_run(
     """
     run = session.get(TaskRun, run_id)
     if run is None or run.lease_owner != owner:
+        return False
+    if attempt is not None and run.attempt != attempt:
         return False
     ensure_run_transition(run.status, status)
     now = utcnow()
@@ -286,14 +299,15 @@ def release_run(
     # Fencing: the owner/status check and the write are one UPDATE, so a
     # run taken away between the read above and this write is not
     # overwritten by the worker that used to hold it.
+    conditions = [
+        TaskRun.id == run_id,
+        TaskRun.lease_owner == owner,
+        TaskRun.status == run.status,
+    ]
+    if attempt is not None:
+        conditions.append(TaskRun.attempt == attempt)
     result = session.execute(
-        update(TaskRun)
-        .where(
-            TaskRun.id == run_id,
-            TaskRun.lease_owner == owner,
-            TaskRun.status == run.status,
-        )
-        .values(**values)
+        update(TaskRun).where(*conditions).values(**values)
     )
     session.commit()
     return int(cast("CursorResult[Any]", result).rowcount or 0) == 1
@@ -465,30 +479,56 @@ def recompute_task_status(
     transition table would otherwise forbid ``FAILED -> SUCCESS``, and rightly
     so.
     """
-    task = session.get(Task, task_id)
+    # Lock the task row first, then the runs (always in that order, so
+    # concurrent folds / cancel / retry cannot deadlock or interleave).
+    # Without this, two workers finishing two targets at once could each
+    # fold a stale run set: the later commit wrote RUNNING back over
+    # SUCCESS and the task stuck non-terminal forever (retry refused).
+    # populate_existing: a long-lived session's identity map must not
+    # hand back the status as this process last saw it.
+    task = session.execute(
+        select(Task)
+        .where(Task.id == task_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if task is None:
+        session.rollback()
         return None
 
     runs = list(
-        session.execute(select(TaskRun).where(TaskRun.task_id == task_id)).scalars()
+        session.execute(
+            select(TaskRun)
+            .where(TaskRun.task_id == task_id)
+            .order_by(TaskRun.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalars()
     )
     cancel_requested = task.cancel_requested_at is not None
     target = aggregate_task_status(
         [r.status for r in runs], cancel_requested=cancel_requested
     )
     if target == task.status:
+        # Release the row locks; an early return that keeps the
+        # transaction open would block the next fold until session close.
+        session.rollback()
         return target
 
     route: tuple[str, ...]
-    if allow_terminal_repivot and is_task_terminal(task.status) and is_task_terminal(target):
-        # Human re-verdict: the old classification was based on incomplete
-        # information. Skip the automatic-transition guard on purpose.
-        route = (target,)
-    else:
-        # A fold may want to skip a state nobody observed (a one-server task can
-        # finish between two recomputations). Walk the legal path instead of
-        # adding a shortcut edge to the table.
-        route = task_route(task.status, target)
+    try:
+        if allow_terminal_repivot and is_task_terminal(task.status) and is_task_terminal(target):
+            # Human re-verdict: the old classification was based on incomplete
+            # information. Skip the automatic-transition guard on purpose.
+            route = (target,)
+        else:
+            # A fold may want to skip a state nobody observed (a one-server task can
+            # finish between two recomputations). Walk the legal path instead of
+            # adding a shortcut edge to the table.
+            route = task_route(task.status, target)
+    except Exception:
+        session.rollback()
+        raise
 
     now = utcnow()
     for step in route:

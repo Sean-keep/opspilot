@@ -26,6 +26,9 @@ from shared.task_protocol import (
     PROBE_FINISHED,
     PROBE_UNREACHABLE,
     RUN_ACTIVE,
+    RUN_TERMINAL,
+    TASK_TERMINAL,
+    Task,
     TaskRun,
     TaskStep,
     claim_runs,
@@ -35,7 +38,7 @@ from shared.task_protocol import (
     renew_leases,
 )
 from shared.task_protocol.claim import apply_recovery
-from sqlalchemy import func, select, text
+from sqlalchemy import exists, func, select, text
 
 from worker.db import get_factory
 from worker.runner import Runner
@@ -76,6 +79,12 @@ class Scheduler:
             did_work |= self._recover_expired(session)
         finally:
             session.close()
+
+        # 1b. Self-heal stuck folds: a non-terminal task whose runs are
+        # all terminal is a lost recompute (crash between run settle and
+        # fold, or a pre-locking race). Bounded, own session, before
+        # claiming so a healed task is retryable/observable promptly.
+        did_work |= self._sweep_stuck_tasks(factory)
 
         # 2. Claim and run one at a time, up to the concurrency limit per
         # tick. Execution here is sequential, so claiming a batch up front
@@ -120,6 +129,54 @@ class Scheduler:
             session.close()
 
     # ------------------------------------------------------------------
+    def _sweep_stuck_tasks(self, factory: Any, *, limit: int = 50) -> bool:
+        """Re-fold non-terminal tasks whose runs are all terminal.
+
+        Bounded (``limit`` per tick) and on its own session so a sweep
+        failure cannot poison the claim session. Each recompute locks
+        and re-reads, so a candidate that healed meanwhile is a no-op.
+        """
+        session = factory()
+        try:
+            has_run = exists(
+                select(TaskRun.id).where(TaskRun.task_id == Task.id)
+            )
+            has_open_run = exists(
+                select(TaskRun.id).where(
+                    TaskRun.task_id == Task.id,
+                    TaskRun.status.notin_(sorted(RUN_TERMINAL)),
+                )
+            )
+            candidate_ids = list(
+                session.execute(
+                    select(Task.id)
+                    .where(
+                        Task.status.notin_(sorted(TASK_TERMINAL)),
+                        has_run,
+                        ~has_open_run,
+                    )
+                    .order_by(Task.id)
+                    .limit(limit)
+                ).scalars()
+            )
+            session.rollback()
+            healed = False
+            for task_id in candidate_ids:
+                try:
+                    target = recompute_task_status(session, task_id=int(task_id))
+                except Exception:
+                    session.rollback()
+                    log.exception("worker.sweep_recompute_failed", task_id=task_id)
+                    continue
+                if target is not None:
+                    healed = True
+                    log.info(
+                        "worker.sweep_recomputed", task_id=task_id, status=target
+                    )
+            return healed
+        finally:
+            session.close()
+
     def _renew(self, session: Any, run_ids: list[int]) -> None:
         renewed = renew_leases(
             session,
@@ -174,8 +231,10 @@ class Scheduler:
             if run is None:
                 continue
             session.refresh(run)
-            probe, evidence = self._probe_remote(session, run)
             idempotency_class = self._worst_idempotency_class(session, run)
+            probe, evidence = self._probe_remote(
+                session, run, idempotency_class=idempotency_class
+            )
             precheck_ok = False
             if idempotency_class != IDEMPOTENCY_SAFE and probe == PROBE_FINISHED:
                 precheck_ok = self._precheck_target_state(session, run)
@@ -206,17 +265,22 @@ class Scheduler:
         return True
 
     def _probe_remote(
-        self, session: Any, run: TaskRun
+        self, session: Any, run: TaskRun, *, idempotency_class: str
     ) -> tuple[str, dict[str, Any]]:
         """Step 1 of lease recovery: what is the remote actually doing?
 
-        S2's only kind is a read-only check, so the probe is "can we still
-        reach this host with its pinned key". A reachable host whose work is
-        ``SAFE`` may be re-run; an unreachable one is undetermined and stops.
+        Honest limits: this probe only proves reachability (``true`` over
+        the pinned SSH key). It cannot prove the remote work finished,
+        and it can never prove ``still_running`` — there is no remote
+        process probe yet. So:
 
-        S3 replaces this with the real Action Registry probes
-        (``systemd.is_active``, PID files, port checks) once actions carry an
-        ``idempotency_class``.
+        * ``SAFE`` work + reachable host -> ``PROBE_FINISHED`` in the
+          narrow sense "safe to re-run"; evidence says exactly that.
+        * non-``SAFE`` work + reachable host -> ``PROBE_UNREACHABLE``
+          (undetermined): writing "finished" evidence we do not have
+          would let recovery requeue/skip destructive work on a guess.
+          The run goes ``UNKNOWN`` for a human verdict.
+        * unreachable host -> ``PROBE_UNREACHABLE`` either way.
         """
         server = self._load_server(session, int(run.server_id))
         if server is None:
@@ -249,10 +313,24 @@ class Scheduler:
                 )
                 # A trivial read-only probe. Never a state-changing command.
                 result = port.run(ctx, ("true",))
+                if idempotency_class != IDEMPOTENCY_SAFE:
+                    return PROBE_UNREACHABLE, {
+                        "host": str(server["hostname"]),
+                        "probe_argv": ["true"],
+                        "exit_code": result.exit_code,
+                        "reachable": True,
+                        "note": (
+                            "host reachable, but reachability cannot prove "
+                            "non-SAFE remote work finished; outcome "
+                            "undetermined"
+                        ),
+                    }
                 return PROBE_FINISHED, {
                     "host": str(server["hostname"]),
                     "probe_argv": ["true"],
                     "exit_code": result.exit_code,
+                    "reachable": True,
+                    "note": "host reachable; SAFE steps may re-run",
                 }
         except TransportError as exc:
             return PROBE_UNREACHABLE, {

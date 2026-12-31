@@ -353,6 +353,22 @@ GIT_MODE=0
 rm -rf "$STAGE_DIR" "$ROLLBACK_DIR"
 mkdir -p "$STAGE_DIR"
 
+# A pidfile is a claim, not proof: the pid may have been recycled by an
+# unrelated process since it was written. Only signal a pid whose
+# /proc cmdline is this install's api/worker entry point.
+pid_is_ours() {
+  local pid="$1" name="$2" marker cmdline
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [[ -r "/proc/${pid}/cmdline" ]] || return 1
+  case "$name" in
+    api) marker="backend.app.main:app" ;;
+    worker) marker="worker.main" ;;
+    *) return 1 ;;
+  esac
+  cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+  [[ "$cmdline" == *"${INSTALL_DIR}"* && "$cmdline" == *"$marker"* ]]
+}
+
 stop_services() {
   if [[ $HAS_SYSTEMD -eq 1 ]]; then
     systemctl stop opspilot-api opspilot-worker 2>/dev/null || true
@@ -362,13 +378,41 @@ stop_services() {
     if [[ -f "${INSTALL_DIR}/data/${name}.pid" ]]; then
       pid="$(cat "${INSTALL_DIR}/data/${name}.pid" 2>/dev/null || true)"
       if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-        kill "$pid" 2>/dev/null || true
-        for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-        kill -9 "$pid" 2>/dev/null || true
+        if pid_is_ours "$pid" "$name"; then
+          kill "$pid" 2>/dev/null || true
+          for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+          # Re-verify before SIGKILL: the pid could have been recycled
+          # during the grace period.
+          if kill -0 "$pid" 2>/dev/null && pid_is_ours "$pid" "$name"; then
+            kill -9 "$pid" 2>/dev/null || true
+          fi
+        else
+          warn "pidfile ${name}.pid names pid ${pid}, which is not this install's ${name} process; not signalling it"
+        fi
       fi
       rm -f "${INSTALL_DIR}/data/${name}.pid"
     fi
   done
+}
+
+# healthz only proves the API. A dead worker means queued tasks never
+# run while the deploy reports success — verify it explicitly.
+verify_worker_alive() {
+  local pid
+  for _ in $(seq 1 15); do
+    if [[ $HAS_SYSTEMD -eq 1 ]]; then
+      if systemctl is-active --quiet opspilot-worker 2>/dev/null; then
+        return 0
+      fi
+    else
+      pid="$(cat "${INSTALL_DIR}/data/worker.pid" 2>/dev/null || true)"
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && pid_is_ours "$pid" worker; then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 start_direct_services() {
@@ -948,6 +992,17 @@ done
 if [[ $HEALTH_OK -eq 1 ]]; then
   log "healthz: $(curl -fsS "http://127.0.0.1:${API_PORT}/healthz")"
   log "readyz:  $(curl -fsS "http://127.0.0.1:${API_PORT}/readyz" || echo 'not ready')"
+  if verify_worker_alive; then
+    log "worker: alive"
+  else
+    if [[ $HAS_SYSTEMD -eq 1 ]]; then
+      systemctl --no-pager --full status opspilot-worker | head -n 20 || true
+      journalctl -u opspilot-worker -n 30 --no-pager || true
+    else
+      tail -n 30 "${INSTALL_DIR}/data/worker.log" || true
+    fi
+    fail "worker is not running after deploy (API is healthy; queued tasks would never execute)"
+  fi
 else
   if [[ $HAS_SYSTEMD -eq 1 ]]; then
     systemctl --no-pager --full status opspilot-api | head -n 20 || true

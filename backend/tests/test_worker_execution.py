@@ -316,7 +316,7 @@ class TestLeaseRecovery:
 
         scheduler = Scheduler(worker_id="recovery", settings=settings)
         # Inject a reachable probe by monkeypatching the transport.
-        scheduler._probe_remote = lambda session, run: (  # type: ignore[method-assign]
+        scheduler._probe_remote = lambda session, run, **kw: (  # type: ignore[method-assign]
             "finished",
             {"host": "127.0.0.1", "probe_argv": ["true"]},
         )
@@ -336,7 +336,7 @@ class TestLeaseRecovery:
         run = self._expired(db, step_class="DESTRUCTIVE")
 
         scheduler = Scheduler(worker_id="recovery", settings=settings)
-        scheduler._probe_remote = lambda session, run: (  # type: ignore[method-assign]
+        scheduler._probe_remote = lambda session, run, **kw: (  # type: ignore[method-assign]
             "finished", {"host": "127.0.0.1"}
         )
         assert scheduler._recover_expired(db) is True
@@ -351,7 +351,7 @@ class TestLeaseRecovery:
         run = self._expired(db, step_class="SAFE")
 
         scheduler = Scheduler(worker_id="recovery", settings=settings)
-        scheduler._probe_remote = lambda session, run: (  # type: ignore[method-assign]
+        scheduler._probe_remote = lambda session, run, **kw: (  # type: ignore[method-assign]
             "unreachable", {"error": "refused"}
         )
         assert scheduler._recover_expired(db) is True
@@ -364,7 +364,7 @@ class TestLeaseRecovery:
     ) -> None:
         run = self._expired(db, step_class="DESTRUCTIVE")
         scheduler = Scheduler(worker_id="recovery", settings=settings)
-        scheduler._probe_remote = lambda session, run: ("finished", {})  # type: ignore[method-assign]
+        scheduler._probe_remote = lambda session, run, **kw: ("finished", {})  # type: ignore[method-assign]
         scheduler._recover_expired(db)
         db.refresh(run)
         assert run.status == "UNKNOWN"
