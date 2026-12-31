@@ -55,14 +55,21 @@ PERMISSION_CATALOG: dict[str, str] = {
     "deployment.read": "View deployment records and releases",
     "deployment.create": "Deploy a pinned release to target servers",
     "deployment.rollback": "Create a rollback task to restore a previous release",
-    # -- ops management (运维管理, read-only discovery) -------------------
+    # -- ops management (运维管理) ----------------------------------------
     # Reading the snapshot is safe for viewer; triggering a collection runs
     # commands on the host (read-only ones, but still) and renaming changes
     # what everyone sees, so both sit with operator. Full cron/python
     # command lines are only returned to holders of ops.refresh/ops.rename.
+    # Operating (restart/stop/disable/enable) changes host state and log
+    # output can carry secrets the redactor never saw, so ops.operate and
+    # ops.logs are operator-only and never part of viewer — a viewer must
+    # not reach either through task.read either (results are gated
+    # separately from the task engine's step/log views).
     "ops.read": "View discovered systemd/Supervisor/cron/Python tasks",
     "ops.refresh": "Trigger a read-only task discovery collection on a server",
     "ops.rename": "Rename a discovered task (display name only)",
+    "ops.operate": "Restart/stop/disable/enable a discovered systemd/Supervisor task",
+    "ops.logs": "Read tail logs of a discovered systemd/Supervisor task",
     # -- danger zone (S5+) ----------------------------------------------
     "service.manage": "Restart or stop a managed service on a target server",
     "middleware.install": "Install or reconfigure MySQL, Redis, Nginx, or Supervisor",
@@ -103,6 +110,8 @@ DEFAULT_ROLES: dict[str, RoleSpec] = {
             "ops.read",
             "ops.refresh",
             "ops.rename",
+            "ops.operate",
+            "ops.logs",
             "service.manage",
         ],
     },

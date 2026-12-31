@@ -228,12 +228,15 @@ def _seed_snapshot(
 # Permission catalogue / default roles
 # --------------------------------------------------------------------------
 def test_ops_permissions_in_catalogue_and_roles() -> None:
-    for code in ("ops.read", "ops.refresh", "ops.rename"):
+    for code in ("ops.read", "ops.refresh", "ops.rename", "ops.operate", "ops.logs"):
         assert code in PERMISSION_CATALOG
     assert "ops.read" in DEFAULT_ROLES["viewer"]["permissions"]
     assert "ops.refresh" not in DEFAULT_ROLES["viewer"]["permissions"]
     assert "ops.rename" not in DEFAULT_ROLES["viewer"]["permissions"]
-    for code in ("ops.read", "ops.refresh", "ops.rename"):
+    # Operate/logs are never viewer's: host state and log output.
+    assert "ops.operate" not in DEFAULT_ROLES["viewer"]["permissions"]
+    assert "ops.logs" not in DEFAULT_ROLES["viewer"]["permissions"]
+    for code in ("ops.read", "ops.refresh", "ops.rename", "ops.operate", "ops.logs"):
         assert code in DEFAULT_ROLES["operator"]["permissions"]
         assert code in DEFAULT_ROLES["admin"]["permissions"]
 

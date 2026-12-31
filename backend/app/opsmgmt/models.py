@@ -1,6 +1,6 @@
-"""Ops-management (运维管理) tables: discovery snapshots and display names.
+"""Ops-management (运维管理) tables: snapshots, display names, action results.
 
-Two tables, deliberately separate concerns:
+Three tables, deliberately separate concerns:
 
 * ``ops_task_snapshots`` — append-only output of one ``ops.discover``
   collection round. The worker writes these with raw SQL (the ORM models
@@ -12,9 +12,14 @@ Two tables, deliberately separate concerns:
   ``(server_id, source, raw_name)`` so a custom name survives recollection
   and host-side restarts. Restoring the default name deletes the row;
   there is no empty-string state to interpret.
+* ``ops_action_results`` — the outcome of one ``ops.action`` / ``ops.logs``
+  job, written by the worker. Log output lives here and *only* here: the
+  task engine's steps/logs are readable by ``task.read`` holders (viewer
+  included), so putting log text there would hand it to exactly the role
+  ``ops.logs`` exists to exclude. The API serves a result row only to
+  ``ops.operate`` / ``ops.logs`` holders, matching the job kind.
 
-Nothing here can start, stop, or delete a host task. This stage is
-read-only discovery plus display names.
+There is still no delete-configuration path anywhere in this module.
 """
 
 from __future__ import annotations
@@ -22,7 +27,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.mysql import JSON
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -97,3 +102,51 @@ class OpsTaskName(Base, TimestampMixin):
     raw_name: Mapped[str] = mapped_column(String(512), nullable=False)
     custom_name: Mapped[str] = mapped_column(Name, nullable=False)
     updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+
+
+# Action/log job outcome."denied" is a policy refusal at execution time
+# (e.g. the worker's critical list disagrees with the API's allowlist);
+# "failure" is a command that ran and did not achieve the intent.
+RESULT_SUCCESS = "success"
+RESULT_FAILURE = "failure"
+RESULT_DENIED = "denied"
+
+
+class OpsActionResult(Base, TimestampMixin):
+    """Outcome of one ``ops.action`` / ``ops.logs`` job (worker-written)."""
+
+    __tablename__ = "ops_action_results"
+    __table_args__ = (
+        Index("ix_ops_action_results_server_created", "server_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPk, primary_key=True, autoincrement=True)
+    server_id: Mapped[int] = mapped_column(
+        BigIntPk, ForeignKey("ops_servers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # The orchestrator task that ran the job. Unique: one job, one result.
+    # SET NULL so the record outlives task cleanup.
+    task_id: Mapped[int | None] = mapped_column(
+        BigIntPk,
+        ForeignKey("ops_tasks.id", ondelete="SET NULL"),
+        nullable=True,
+        unique=True,
+        index=True,
+    )
+    # action | logs — decides which permission may read this row.
+    kind: Mapped[str] = mapped_column(ShortStatus, nullable=False)
+    # Effective source/name actually operated on (a Python task records
+    # the systemd unit it resolved to).
+    source: Mapped[str] = mapped_column(ShortStatus, nullable=False)
+    raw_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    # restart/stop/disable/enable, or "logs".
+    action: Mapped[str] = mapped_column(ShortStatus, nullable=False)
+    status: Mapped[str] = mapped_column(ShortStatus, nullable=False, default=RESULT_SUCCESS)
+    # Human outcome, including remote stderr on failure (redacted, capped).
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # Log text for kind=logs, byte-capped by shared.ops_actions. Never
+    # copied into task steps/logs (task.read would leak it to viewer).
+    output: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    lines_returned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    actor_name: Mapped[str] = mapped_column(String(64), nullable=False, default="")

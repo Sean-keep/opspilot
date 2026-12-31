@@ -25,7 +25,9 @@ import hashlib
 import hmac
 import shlex
 import socket
+import time
 from collections.abc import Sequence
+from typing import Any
 
 import paramiko
 
@@ -173,6 +175,78 @@ def discover_host_key(
 
 
 # --------------------------------------------------------------------------
+# Bounded output (log tailing)
+# --------------------------------------------------------------------------
+class _TailBuffer:
+    """Rolling byte tail: keeps the last ``cap`` bytes, drops the rest.
+
+    A log command can emit far more than the caller may hold; keeping the
+    tail (the newest lines) with bounded memory beats reading everything
+    and truncating afterwards, which is unbounded exactly when the host
+    is misbehaving.
+    """
+
+    def __init__(self, cap: int) -> None:
+        self.cap = max(1, cap)
+        self._chunks: list[bytes] = []
+        self._size = 0
+        self.truncated = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self._chunks.append(chunk)
+        self._size += len(chunk)
+        while self._size > self.cap and self._chunks:
+            excess = self._size - self.cap
+            head = self._chunks[0]
+            self.truncated = True
+            if len(head) <= excess:
+                self._chunks.pop(0)
+                self._size -= len(head)
+            else:
+                self._chunks[0] = head[excess:]
+                self._size -= excess
+
+    def bytes(self) -> bytes:
+        return b"".join(self._chunks)
+
+
+def _read_capped(
+    channel: Any,
+    *,
+    max_stdout: int,
+    timeout: int,
+) -> tuple[bytes, bytes, int, bool]:
+    """Drain a channel keeping only bounded tails of stdout/stderr.
+
+    Both streams are drained together — reading stdout to EOF first can
+    deadlock against a process blocked writing stderr. The deadline is a
+    total budget, not an idle timeout: a trickle of output cannot extend
+    the command past ``timeout`` seconds.
+    """
+    out = _TailBuffer(max_stdout)
+    err = _TailBuffer(64 * 1024)
+    deadline = time.monotonic() + timeout
+    while True:
+        progressed = False
+        if channel.recv_ready():
+            out.feed(channel.recv(65536))
+            progressed = True
+        if channel.recv_stderr_ready():
+            err.feed(channel.recv_stderr(65536))
+            progressed = True
+        drained = not channel.recv_ready() and not channel.recv_stderr_ready()
+        if channel.exit_status_ready() and drained:
+            break
+        if time.monotonic() > deadline:
+            raise TransportError(f"command timed out after {timeout}s")
+        if not progressed:
+            time.sleep(0.02)
+    return out.bytes(), err.bytes(), int(channel.recv_exit_status()), out.truncated
+
+
+# --------------------------------------------------------------------------
 # The port
 # --------------------------------------------------------------------------
 class SshExecPort:
@@ -262,6 +336,19 @@ class SshExecPort:
                 raise TransportError(f"could not send stdin to {ctx.host}: {exc}") from exc
             finally:
                 chan_stdin.close()
+            if ctx.max_output_bytes:
+                out_bytes, err_bytes, code, truncated = _read_capped(
+                    stdout.channel,
+                    max_stdout=ctx.max_output_bytes,
+                    timeout=timeout,
+                )
+                return ExecResult(
+                    exit_code=code,
+                    stdout=out_bytes.decode("utf-8", errors="replace"),
+                    stderr=err_bytes.decode("utf-8", errors="replace"),
+                    argv=tuple(argv),
+                    truncated=truncated,
+                )
             out = stdout.read().decode("utf-8", errors="replace")
             err = stderr.read().decode("utf-8", errors="replace")
             code = stdout.channel.recv_exit_status()
