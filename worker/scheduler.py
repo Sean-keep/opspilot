@@ -26,7 +26,6 @@ from shared.task_protocol import (
     PROBE_FINISHED,
     PROBE_UNREACHABLE,
     RUN_ACTIVE,
-    RUN_WAITING,
     TaskRun,
     TaskStep,
     claim_runs,
@@ -78,24 +77,34 @@ class Scheduler:
         finally:
             session.close()
 
-        # 2. Claim up to the concurrency limit and run each to a terminal state.
+        # 2. Claim and run one at a time, up to the concurrency limit per
+        # tick. Execution here is sequential, so claiming a batch up front
+        # only lets the queued claims' leases tick down while the first
+        # run executes — the second run then looks orphaned to recovery
+        # and gets marked UNKNOWN (or re-executed by another worker)
+        # before it ever started. A run is claimed only when this worker
+        # is actually about to execute it; its heartbeat thread keeps the
+        # lease alive from there.
         session = factory()
         try:
-            claimed = claim_runs(
+            runner = Runner(
                 session,
-                owner=self.worker_id,
-                limit=self.settings.worker_concurrency,
-                lease_seconds=self.settings.lease_seconds,
+                self.settings,
+                worker_id=self.worker_id,
+                session_factory=factory,
             )
-            if not claimed:
-                return did_work
-
-            runner = Runner(session, self.settings, worker_id=self.worker_id)
-            for run in claimed:
+            for _ in range(max(1, self.settings.worker_concurrency)):
                 if self._is_stopping():
-                    # Put unstarted work back rather than holding the lease.
-                    self._release_for_shutdown(session, run.run_id)
-                    continue
+                    break
+                claimed = claim_runs(
+                    session,
+                    owner=self.worker_id,
+                    limit=1,
+                    lease_seconds=self.settings.lease_seconds,
+                )
+                if not claimed:
+                    break
+                run = claimed[0]
                 did_work = True
                 try:
                     outcome = runner.execute(run)
@@ -143,25 +152,28 @@ class Scheduler:
                 worker_id=self.worker_id,
             )
 
-    def _release_for_shutdown(self, session: Any, run_id: int) -> None:
-        run = session.get(TaskRun, run_id)
-        if run is None or run.lease_owner != self.worker_id:
-            return
-        run.status = RUN_WAITING
-        run.lease_owner = ""
-        run.lease_expires_at = None
-        session.commit()
-        log.info("worker.run_requeued_on_shutdown", run_id=run_id)
-
     # ------------------------------------------------------------------
     # Lease recovery
     # ------------------------------------------------------------------
     def _recover_expired(self, session: Any) -> bool:
         candidates = find_expired_runs(session, limit=20)
         if not candidates:
+            session.rollback()
             return False
+        # Snapshot the ids, then roll back to drop the FOR UPDATE row
+        # locks before probing: the probe is an SSH round trip, and
+        # holding the locks through it would block the owner's heartbeat
+        # renewal — manufacturing the very lease expiry recovery exists
+        # to judge. apply_recovery re-checks the lease under a fresh
+        # lock, so a renewal that lands during the probe wins.
+        candidate_ids = [int(run.id) for run in candidates]
+        session.rollback()
 
-        for run in candidates:
+        for run_id in candidate_ids:
+            run = session.get(TaskRun, run_id)
+            if run is None:
+                continue
+            session.refresh(run)
             probe, evidence = self._probe_remote(session, run)
             idempotency_class = self._worst_idempotency_class(session, run)
             precheck_ok = False
