@@ -61,6 +61,24 @@ def test_one_bad_entry_refuses_the_whole_setting() -> None:
 
 
 # ==========================================================================
+# Ops critical-service allowlist (运维管理)
+# ==========================================================================
+def test_ops_critical_allowlist_exact_names() -> None:
+    assert Settings().ops_critical_allowlist() == frozenset()
+    settings = Settings(ops_operate_critical_allowlist=" redis-server , nginx.service ,, ")
+    assert settings.ops_critical_allowlist() == frozenset({"redis-server", "nginx.service"})
+
+
+@pytest.mark.parametrize("raw", ["*", "redis-*", "ssh;id", "my service", "$(id)"])
+def test_ops_critical_allowlist_refuses_wildcards_and_shell(raw: str) -> None:
+    with pytest.raises(ValueError):
+        Settings(ops_operate_critical_allowlist=raw)
+    """Never "the good ones apply and the bad one is quietly dropped"."""
+    with pytest.raises(ValueError):
+        Settings(allowed_write_prefixes="/opt/20kpay/, /")
+
+
+# ==========================================================================
 # Production fail-fast
 # ==========================================================================
 def test_production_without_secrets_refuses_to_start() -> None:

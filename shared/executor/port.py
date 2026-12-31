@@ -22,6 +22,8 @@ class ExecResult:
     stderr: str
     # argv as actually executed, for the audit trail. Never a shell string.
     argv: tuple[str, ...] = ()
+    # True when stdout was cut to the context's ``max_output_bytes`` tail.
+    truncated: bool = False
 
     @property
     def ok(self) -> bool:
@@ -42,6 +44,11 @@ class ExecContext:
     # Set when the host key is pinned and verified. Commands must refuse to
     # run without it.
     host_key_fingerprint: str = ""
+    # When set, the transport keeps only the last this-many bytes of
+    # stdout (rolling tail, bounded memory) and marks the result
+    # truncated. Log tailing sets it; ordinary commands leave it unset
+    # and keep the historical full read.
+    max_output_bytes: int | None = None
     extra: dict[str, object] = field(default_factory=dict)
 
 

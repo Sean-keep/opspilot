@@ -151,7 +151,10 @@ Cmnd_Alias OPSPILOT_UNIT = \\
     /usr/bin/systemctl restart *, \\
     /usr/bin/systemctl start *, \\
     /usr/bin/systemctl stop *, \\
+    /usr/bin/systemctl disable *, \\
+    /usr/bin/systemctl enable *, \
     /usr/bin/systemctl cat *, \\
+    /usr/bin/journalctl *, \\
     /usr/bin/systemctl daemon-reload
 
 # Installing a generated unit file. The destination is restricted to the

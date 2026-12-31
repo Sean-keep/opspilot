@@ -43,9 +43,16 @@ from shared.executor.port import (
 )
 from shared.executor.ssh import SshExecPort
 from shared.logsetup import get_logger
+from shared.ops_actions import (
+    OpsActionRefused,
+    execute_action,
+    fetch_logs,
+    validate_target,
+)
 from shared.ops_discovery import collect_ops_tasks
 from shared.redaction import redact, redact_params, redact_text
 from shared.task_protocol import (
+    IDEMPOTENCY_DESTRUCTIVE,
     IDEMPOTENCY_SAFE,
     RUN_CANCELLED,
     RUN_CANCELLING,
@@ -77,7 +84,15 @@ log = get_logger(__name__)
 #: ``backend.app.orchestrator.service.TASK_KINDS`` — a kind one side accepts and
 #: the other ignores is a task that sits in the queue forever.
 SUPPORTED_KINDS = frozenset(
-    {"server.check", "app.deploy", "app.rollback", "template.apply", "ops.discover"}
+    {
+        "server.check",
+        "app.deploy",
+        "app.rollback",
+        "template.apply",
+        "ops.discover",
+        "ops.action",
+        "ops.logs",
+    }
 )
 
 
@@ -261,6 +276,8 @@ class Runner:
             "app.rollback": self._run_deploy,
             "template.apply": self._run_template_apply,
             "ops.discover": self._run_ops_discover,
+            "ops.action": self._run_ops_job,
+            "ops.logs": self._run_ops_job,
         }[claimed.kind]
 
         try:
@@ -552,6 +569,309 @@ class Runner:
                 "payload": json.dumps(payload, ensure_ascii=False) if payload else None,
                 "error_detail": error_detail[:4000],
                 "now": now.replace(tzinfo=None),
+            },
+        )
+        self.session.commit()
+
+    # ------------------------------------------------------------------
+    # Ops operate / logs (运维管理启停与日志)
+    # ------------------------------------------------------------------
+    def _run_ops_job(self, claimed: ClaimedRun, run: TaskRun) -> RunOutcome:
+        """Execute one ``ops.action`` / ``ops.logs`` job.
+
+        Params were built by the API from the discovery snapshot, but they
+        are re-validated here as untrusted data: source/action enums, the
+        effective target's shape, source/effective consistency (cron can
+        never become an operation, whatever the params claim), and — in
+        :mod:`shared.ops_actions` — the critical-service list against
+        this worker's own allowlist configuration.
+
+        The outcome (including log text) lands in ``ops_action_results``,
+        which the API gates by ``ops.operate``/``ops.logs``. Step results
+        and task logs carry metadata only, because ``task.read`` holders
+        (viewer included) can read those.
+        """
+        params = dict(claimed.params or {})
+        is_logs = claimed.kind == "ops.logs"
+        audit_action = "ops.logs" if is_logs else "ops.operate"
+        action = str(params.get("action") or ("logs" if is_logs else ""))
+        source = str(params.get("source") or "")
+        effective_source = str(params.get("effective_source") or "")
+        effective_name = str(params.get("effective_name") or "")
+        actor_id = params.get("actor_id") if isinstance(params.get("actor_id"), int) else None
+        actor_name = str(params.get("actor_name") or "")
+
+        def finish(
+            *,
+            status: str,
+            detail: str,
+            output: str = "",
+            truncated: bool = False,
+            lines_returned: int = 0,
+            step: TaskStep | None = None,
+            duration: int = 0,
+        ) -> RunOutcome:
+            self._store_ops_result(
+                run,
+                kind="logs" if is_logs else "action",
+                source=effective_source or source,
+                raw_name=effective_name or str(params.get("raw_name") or ""),
+                action=action or ("logs" if is_logs else ""),
+                status=status,
+                detail=detail,
+                output=output,
+                truncated=truncated,
+                lines_returned=lines_returned,
+                actor_name=actor_name,
+            )
+            self._store_ops_audit(
+                run,
+                audit_action=audit_action,
+                actor_id=actor_id,
+                actor_name=actor_name,
+                result=status,
+                detail=detail,
+                snapshot={
+                    "server_id": run.server_id,
+                    "source": source,
+                    "raw_name": str(params.get("raw_name") or ""),
+                    "effective_source": effective_source,
+                    "effective_name": effective_name,
+                    "action": action,
+                },
+            )
+            if step is not None:
+                step.status = "SUCCESS" if status == "success" else "FAILED"
+                step.finished_at = utcnow()
+                step.duration_ms = duration
+                step.exit_code = 0 if status == "success" else 1
+                # Metadata only — never log text or remote stderr.
+                step.result_json = {
+                    "action": action,
+                    "source": effective_source,
+                    "status": status,
+                    "lines_returned": lines_returned,
+                    "truncated": truncated,
+                }
+                self.session.commit()
+            if status == "success":
+                self.log(
+                    run.id,
+                    f"ops {action} on {effective_name} succeeded",
+                    step_id=step.id if step else None,
+                )
+                if step is not None:
+                    return self._succeed(run, step)
+                return self._fail(run, "ops job finished without a step")
+            # Generic run error: the gated result row carries the detail.
+            return self._fail(run, f"ops {action} on {effective_name} {status}; see ops result")
+
+        # -- params re-validation (before any host contact) --------------
+        refusal = self._validate_ops_params(
+            is_logs=is_logs,
+            action=action,
+            source=source,
+            effective_source=effective_source,
+            effective_name=effective_name,
+        )
+        if refusal:
+            return finish(status="denied", detail=refusal)
+
+        server = self._load_server(run.server_id)
+        if server is None:
+            return finish(status="failure", detail=f"server {run.server_id} no longer exists")
+        try:
+            self._require_active_server(server)
+            self._require_verified_host(run, server)
+        except RunBlocked as exc:
+            return finish(status="failure", detail=redact_text(str(exc)))
+
+        step = self._start_step(
+            run,
+            step_key="ops_logs" if is_logs else "ops_action",
+            action=claimed.kind,
+            idempotency_class=IDEMPOTENCY_SAFE if is_logs else IDEMPOTENCY_DESTRUCTIVE,
+            params={
+                "server_id": run.server_id,
+                "source": effective_source,
+                "action": action,
+            },
+        )
+        if self._cancel_requested(run.id):
+            return self._cancel_during_step(run, step, signal_sent=False, remote_exit=None)
+
+        started = time.monotonic()
+        try:
+            with self._session_to(server) as (ctx, port):
+                if is_logs:
+                    outcome = fetch_logs(
+                        port,
+                        ctx,
+                        source=effective_source,
+                        name=effective_name,
+                        lines=int(params.get("lines") or 200),
+                        offset=int(params.get("offset") or 0),
+                        stream=str(params.get("stream") or "stdout"),
+                    )
+                    duration = int((time.monotonic() - started) * 1000)
+                    return finish(
+                        status="success" if outcome.ok else "failure",
+                        detail=outcome.detail,
+                        output=outcome.text if outcome.ok else "",
+                        truncated=outcome.truncated,
+                        lines_returned=outcome.lines_returned,
+                        step=step,
+                        duration=duration,
+                    )
+                action_outcome = execute_action(
+                    port,
+                    ctx,
+                    source=effective_source,
+                    name=effective_name,
+                    action=action,
+                    allow_critical=self.settings.ops_critical_allowlist(),
+                )
+                duration = int((time.monotonic() - started) * 1000)
+                return finish(
+                    status="success" if action_outcome.ok else "failure",
+                    detail=action_outcome.detail,
+                    step=step,
+                    duration=duration,
+                )
+        except OpsActionRefused as exc:
+            duration = int((time.monotonic() - started) * 1000)
+            return finish(
+                status="denied", detail=str(exc), step=step, duration=duration
+            )
+        except (RunBlocked, TransportError) as exc:
+            duration = int((time.monotonic() - started) * 1000)
+            return finish(
+                status="failure",
+                detail=redact_text(str(exc)),
+                step=step,
+                duration=duration,
+            )
+
+    @staticmethod
+    def _validate_ops_params(
+        *,
+        is_logs: bool,
+        action: str,
+        source: str,
+        effective_source: str,
+        effective_name: str,
+    ) -> str:
+        """Empty string when params are consistent; refusal reason else."""
+        if is_logs and action != "logs":
+            return f"ops.logs job carries action {action!r}, refusing"
+        if not is_logs and action not in ("restart", "stop", "disable", "enable"):
+            return f"ops.action job carries unknown action {action!r}, refusing"
+        if source == "cron":
+            return "cron tasks are read-only; refusing to operate or tail logs"
+        if source not in ("systemd", "supervisor", "python"):
+            return f"unknown ops source {source!r}, refusing"
+        if effective_source not in ("systemd", "supervisor"):
+            return f"unknown effective source {effective_source!r}, refusing"
+        if source in ("systemd", "supervisor") and effective_source != source:
+            return "effective source does not match discovered source, refusing"
+        if source == "python" and effective_source != "systemd":
+            return "python tasks may only operate through a systemd unit, refusing"
+        try:
+            validate_target(effective_source, effective_name)
+        except OpsActionRefused as exc:
+            return str(exc)
+        return ""
+
+    def _store_ops_result(
+        self,
+        run: TaskRun,
+        *,
+        kind: str,
+        source: str,
+        raw_name: str,
+        action: str,
+        status: str,
+        detail: str,
+        output: str,
+        truncated: bool,
+        lines_returned: int,
+        actor_name: str,
+    ) -> None:
+        now = utcnow().replace(tzinfo=None)
+        self.session.execute(
+            text(
+                """
+                INSERT INTO ops_action_results
+                    (server_id, task_id, kind, source, raw_name, action,
+                     status, detail, output, truncated, lines_returned,
+                     actor_name, created_at, updated_at)
+                VALUES
+                    (:server_id, :task_id, :kind, :source, :raw_name, :action,
+                     :status, :detail, :output, :truncated, :lines_returned,
+                     :actor_name, :now, :now)
+                """
+            ),
+            {
+                "server_id": run.server_id,
+                "task_id": run.task_id,
+                "kind": kind,
+                "source": source[:32],
+                "raw_name": raw_name[:512],
+                "action": action[:32],
+                "status": status,
+                "detail": redact_text(detail)[:4000],
+                # Log text is the payload the operator asked for; it is
+                # byte-capped upstream and gated by ops.logs on read.
+                "output": output,
+                "truncated": 1 if truncated else 0,
+                "lines_returned": lines_returned,
+                "actor_name": actor_name[:64],
+                "now": now,
+            },
+        )
+        self.session.commit()
+
+    def _store_ops_audit(
+        self,
+        run: TaskRun,
+        *,
+        audit_action: str,
+        actor_id: int | None,
+        actor_name: str,
+        result: str,
+        detail: str,
+        snapshot: dict[str, Any],
+    ) -> None:
+        # Audit table is API-owned; plain insert, same pattern as the
+        # snapshot table. The worker records the executed outcome; the
+        # API already recorded the queueing (and any refusal to queue).
+        now = utcnow().replace(tzinfo=None)
+        scrubbed = redact(snapshot)
+        self.session.execute(
+            text(
+                """
+                INSERT INTO ops_audit_logs
+                    (actor_id, actor_name, action, target_type, target_id,
+                     result, detail, request_id, task_id, snapshot,
+                     created_at, updated_at)
+                VALUES
+                    (:actor_id, :actor_name, :action, 'ops_task', :target_id,
+                     :result, :detail, '', :task_id, :snapshot, :now, :now)
+                """
+            ),
+            {
+                "actor_id": actor_id,
+                "actor_name": actor_name[:128],
+                "action": audit_action,
+                "target_id": str(run.server_id),
+                "result": result,
+                "detail": redact_text(detail)[:2000],
+                "task_id": run.task_id,
+                "snapshot": json.dumps(
+                    scrubbed if isinstance(scrubbed, dict) else {"value": scrubbed},
+                    ensure_ascii=False,
+                ),
+                "now": now,
             },
         )
         self.session.commit()

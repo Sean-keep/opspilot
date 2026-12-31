@@ -1,22 +1,32 @@
 <script setup lang="ts">
 /**
- * 运维管理 (read-only): systemd / Supervisor / cron / Python tasks discovered
- * on one server, from the latest collection snapshot.
+ * 运维管理: systemd / Supervisor / cron / Python tasks discovered on one
+ * server, from the latest collection snapshot.
  *
- * This page never changes host state. Refresh only enqueues a collection
- * task for the Worker; rename only edits our display-name registry. Every
- * action reports its real outcome — a queued refresh is not shown as a
- * completed one, and a failed rename keeps the editor open with the error.
+ * Refresh only enqueues a collection; rename only edits our display-name
+ * registry. Restart/stop/disable/enable and log tails (operator-only:
+ * ops.operate / ops.logs) enqueue a job for the Worker and this page
+ * polls its result — queued is shown as queued, success only after the
+ * worker verified the new state, and failure carries the remote error.
+ * Buttons the backend would refuse (critical services, cron, unmanaged
+ * Python, Supervisor 关闭/启用) are disabled with the server's reason.
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { ApiError, NetworkError } from '@/api/client'
 import { listServers } from '@/api/inventory'
-import { listOpsTasks, refreshOpsServer, renameOpsTask } from '@/api/opsmgmt'
+import {
+  getOpsResult,
+  listOpsTasks,
+  operateOpsTask,
+  refreshOpsServer,
+  renameOpsTask,
+  requestOpsLogs,
+} from '@/api/opsmgmt'
 import PermissionGate from '@/components/PermissionGate.vue'
 import RequestError from '@/components/RequestError.vue'
 import { useAuthStore } from '@/stores/auth'
-import type { OpsSource, OpsTaskListOut, OpsTaskOut, ServerOut } from '@/types/api'
+import type { OpsAction, OpsResultOut, OpsSource, OpsTaskListOut, OpsTaskOut, ServerOut } from '@/types/api'
 
 const auth = useAuthStore()
 
@@ -37,6 +47,26 @@ let pollTimer: ReturnType<typeof setTimeout> | null = null
 let pollGeneration = 0
 
 const expandedKey = ref<string | null>(null)
+
+// -- operate / logs ---------------------------------------------------------
+const ACTION_LABELS: Record<OpsAction, string> = {
+  restart: '重启',
+  stop: '停止',
+  disable: '关闭',
+  enable: '启用',
+}
+const ACTION_ORDER: OpsAction[] = ['restart', 'stop', 'disable', 'enable']
+const pendingAction = ref<{ item: OpsTaskOut; action: OpsAction } | null>(null)
+const busyKey = ref<string | null>(null)
+const logsItem = ref<OpsTaskOut | null>(null)
+const logsResult = ref<OpsResultOut | null>(null)
+const logsLoading = ref(false)
+const logsError = ref('')
+const logsLines = ref(200)
+const logsOffset = ref(0)
+const logsStream = ref<'stdout' | 'stderr'>('stdout')
+let actionGeneration = 0
+let logsGeneration = 0
 const editingKey = ref<string | null>(null)
 const editName = ref('')
 const savingKey = ref<string | null>(null)
@@ -64,6 +94,8 @@ const STATUS_LABELS: Record<string, string> = {
 
 const selectableServers = computed(() => servers.value.filter((s) => s.status !== 'deleted'))
 const canRefresh = computed(() => auth.hasPermission('ops.refresh'))
+const canOperate = computed(() => auth.hasPermission('ops.operate'))
+const canLogs = computed(() => auth.hasPermission('ops.logs'))
 const counts = computed(() => data.value?.counts ?? { total: 0, by_source: {}, by_status: {} })
 const statusOptions = computed(() => Object.keys(counts.value.by_status).sort())
 const neverCollected = computed(
@@ -212,7 +244,7 @@ function stopPolling(): void {
  * lands a new attempt; a failed attempt or a timeout is reported as such,
  * never as success.
  */
-async function refresh(): Promise<void> {
+async function refresh(prefix = ''): Promise<void> {
   if (serverId.value === null || refreshing.value) {
     return
   }
@@ -231,7 +263,7 @@ async function refresh(): Promise<void> {
   }
   message.value = {
     kind: 'ok',
-    text: `采集已排队（任务 #${taskId}），等待 Worker 采集…`,
+    text: `${prefix}采集已排队（任务 #${taskId}），等待 Worker 采集…`,
   }
 
   const generation = ++pollGeneration
@@ -322,8 +354,173 @@ function toggleExpand(item: OpsTaskOut): void {
   expandedKey.value = expandedKey.value === key ? null : key
 }
 
+// -- operate ----------------------------------------------------------------
+function actionSemantics(item: OpsTaskOut, action: OpsAction): string {
+  const target = item.effective_name || item.raw_name
+  if (item.effective_source === 'supervisor') {
+    return action === 'restart'
+      ? `supervisorctl restart ${target}（自启设置不变）`
+      : `supervisorctl stop ${target}（自启设置不变，supervisord 重启后仍会按 autostart 拉起）`
+  }
+  const verbs: Record<OpsAction, string> = {
+    restart: `systemctl restart ${target}`,
+    stop: `systemctl stop ${target}（开机自启不变）`,
+    disable: `systemctl disable ${target} 并立即停止（关闭后开机不再自启）`,
+    enable: `systemctl enable ${target} 并立即启动（恢复开机自启）`,
+  }
+  return verbs[action]
+}
+
+function askAction(item: OpsTaskOut, action: OpsAction): void {
+  pendingAction.value = { item, action }
+}
+
+function cancelAction(): void {
+  pendingAction.value = null
+}
+
+/** Poll a queued job until terminal; never report queued as done. */
+async function pollResult(
+  taskId: number,
+  generation: number,
+  current: () => number,
+): Promise<OpsResultOut | null> {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const result = await getOpsResult(taskId)
+    if (generation !== current()) {
+      return null
+    }
+    if (result.status !== 'queued' && result.status !== 'running') {
+      return result
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    if (generation !== current()) {
+      return null
+    }
+  }
+  return null
+}
+
+async function confirmAction(): Promise<void> {
+  if (pendingAction.value === null || serverId.value === null) {
+    return
+  }
+  const { item, action } = pendingAction.value
+  const key = itemKey(item)
+  const label = ACTION_LABELS[action]
+  pendingAction.value = null
+  busyKey.value = key
+  message.value = null
+  const generation = ++actionGeneration
+  try {
+    const accepted = await operateOpsTask({
+      server_id: serverId.value,
+      ops_task_id: item.ops_task_id,
+      action,
+      confirm: true,
+    })
+    message.value = {
+      kind: 'ok',
+      text: `${label}「${item.name}」已排队（任务 #${accepted.task_id}），等待 Worker 执行…`,
+    }
+    const result = await pollResult(accepted.task_id, generation, () => actionGeneration)
+    if (result === null) {
+      message.value = {
+        kind: 'bad',
+        text: `${label}「${item.name}」仍在执行或 Worker 未响应，可到任务中心看任务 #${accepted.task_id}，不要重复提交`,
+      }
+      return
+    }
+    if (result.status === 'success') {
+      const detail = result.detail || `已${label}「${item.name}」`
+      message.value = { kind: 'ok', text: detail }
+      // Re-collect so the list shows the verified new state, not the
+      // pre-action snapshot; keep the success detail in front.
+      if (canRefresh.value) {
+        void refresh(`${detail}。`)
+      } else {
+        void loadTasks()
+      }
+    } else {
+      message.value = {
+        kind: 'bad',
+        text: `${label}「${item.name}」失败：${result.detail || result.status}`,
+      }
+      rowError.value = { ...rowError.value, [key]: `${label}失败：${result.detail}` }
+    }
+  } catch (cause) {
+    message.value = { kind: 'bad', text: `${label}「${item.name}」提交失败：${messageOf(cause)}` }
+    rowError.value = { ...rowError.value, [key]: `${label}失败：${messageOf(cause)}` }
+  } finally {
+    busyKey.value = null
+  }
+}
+
+// -- logs -------------------------------------------------------------------
+async function openLogs(item: OpsTaskOut): Promise<void> {
+  logsItem.value = item
+  logsOffset.value = 0
+  logsStream.value = 'stdout'
+  await loadLogs()
+}
+
+function closeLogs(): void {
+  logsItem.value = null
+  logsResult.value = null
+  logsError.value = ''
+  logsGeneration += 1
+}
+
+async function loadLogs(): Promise<void> {
+  if (logsItem.value === null || serverId.value === null) {
+    return
+  }
+  const item = logsItem.value
+  logsLoading.value = true
+  logsError.value = ''
+  const generation = ++logsGeneration
+  try {
+    const accepted = await requestOpsLogs({
+      server_id: serverId.value,
+      ops_task_id: item.ops_task_id,
+      lines: logsLines.value,
+      offset: logsOffset.value,
+      stream: logsStream.value,
+    })
+    const result = await pollResult(accepted.task_id, generation, () => logsGeneration)
+    if (generation !== logsGeneration) {
+      return
+    }
+    if (result === null) {
+      logsError.value = '日志仍在读取或 Worker 未响应，可稍后重试'
+      return
+    }
+    if (result.status === 'success') {
+      logsResult.value = result
+    } else {
+      logsResult.value = null
+      logsError.value = result.detail || `读取日志失败（${result.status}）`
+    }
+  } catch (cause) {
+    if (generation === logsGeneration) {
+      logsError.value = `读取日志失败：${messageOf(cause)}`
+    }
+  } finally {
+    if (generation === logsGeneration) {
+      logsLoading.value = false
+    }
+  }
+}
+
+function logsPage(delta: number): void {
+  logsOffset.value = Math.max(0, logsOffset.value + delta * logsLines.value)
+  void loadLogs()
+}
+
 onMounted(() => void loadServers())
 onBeforeUnmount(() => {
+  actionGeneration += 1
+  logsGeneration += 1
   stopPolling()
   if (searchTimer !== null) {
     clearTimeout(searchTimer)
@@ -337,8 +534,9 @@ onBeforeUnmount(() => {
       <div>
         <h1 class="ops-title">运维管理</h1>
         <p class="ops-hint">
-          只读查看服务器上的 systemd、Supervisor、Cron 与 Python
-          任务。刷新采集只读取目标机，不会启停或修改任何任务；改名只改本平台的显示名称。
+          查看服务器上的 systemd、Supervisor、Cron 与 Python 任务。刷新采集只读取目标机；改名只改显示名称。
+          重启/停止/关闭/启用与日志仅限有操作权限的账号，关键服务（ssh、docker、数据库、OpsPilot
+          自身等）默认禁止启停；Cron 只读，不立即执行、不编辑、不删除。
         </p>
       </div>
       <div class="ops-header-actions">
@@ -350,7 +548,7 @@ onBeforeUnmount(() => {
             class="btn btn-primary"
             type="button"
             :disabled="refreshing || serverId === null"
-            @click="refresh"
+            @click="refresh()"
           >
             {{ refreshing ? '采集中…' : '刷新采集' }}
           </button>
@@ -525,6 +723,35 @@ onBeforeUnmount(() => {
                 <button class="btn btn-small" type="button" @click="toggleExpand(item)">
                   {{ expandedKey === itemKey(item) ? '收起' : '详情' }}
                 </button>
+                <PermissionGate permission="ops.logs">
+                  <button
+                    class="btn btn-small"
+                    type="button"
+                    :disabled="!item.logs_available || busyKey === itemKey(item)"
+                    :title="item.logs_available ? '查看最近日志' : item.logs_blocked_reason"
+                    @click="openLogs(item)"
+                  >
+                    日志
+                  </button>
+                </PermissionGate>
+                <PermissionGate permission="ops.operate">
+                  <button
+                    v-for="action in ACTION_ORDER"
+                    :key="action"
+                    class="btn btn-small"
+                    :class="{ 'btn-danger': action === 'stop' || action === 'disable' }"
+                    type="button"
+                    :disabled="!item.operate_actions.includes(action) || busyKey === itemKey(item)"
+                    :title="
+                      item.operate_actions.includes(action)
+                        ? actionSemantics(item, action)
+                        : item.operate_blocked_reason
+                    "
+                    @click="askAction(item, action)"
+                  >
+                    {{ busyKey === itemKey(item) ? '执行中…' : ACTION_LABELS[action] }}
+                  </button>
+                </PermissionGate>
                 <PermissionGate permission="ops.rename">
                   <button
                     class="btn btn-small"
@@ -576,6 +803,18 @@ onBeforeUnmount(() => {
                     <dd>{{ detailText(item, 'systemd_unit') }}</dd>
                   </template>
                 </template>
+                <template v-if="item.effective_name && item.effective_name !== item.raw_name">
+                  <dt>操作对象</dt>
+                  <dd class="mono">{{ item.effective_name }}（{{ item.effective_source }}）</dd>
+                </template>
+                <template v-if="canOperate && item.operate_blocked_reason">
+                  <dt>启停限制</dt>
+                  <dd>{{ item.operate_blocked_reason }}</dd>
+                </template>
+                <template v-if="canLogs && !item.logs_available && item.logs_blocked_reason">
+                  <dt>日志限制</dt>
+                  <dd>{{ item.logs_blocked_reason }}</dd>
+                </template>
                 <dt>命令</dt>
                 <dd v-if="item.detail.command_masked" class="muted">
                   已隐藏（当前权限不可见完整命令）
@@ -587,6 +826,98 @@ onBeforeUnmount(() => {
         </template>
       </tbody>
     </table>
+
+    <!-- Second confirmation: names the server, task, and exact semantics. -->
+    <div v-if="pendingAction" class="modal-backdrop" role="presentation">
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ops-action-title">
+        <h2 id="ops-action-title" class="modal-title">
+          确认{{ ACTION_LABELS[pendingAction.action] }}「{{ pendingAction.item.name }}」？
+        </h2>
+        <dl class="modal-facts">
+          <dt>服务器</dt>
+          <dd>{{ selectableServers.find((sv) => sv.id === serverId)?.name ?? serverId }}</dd>
+          <dt>任务</dt>
+          <dd class="mono">{{ pendingAction.item.effective_name || pendingAction.item.raw_name }}</dd>
+          <dt>将执行</dt>
+          <dd class="mono">{{ actionSemantics(pendingAction.item, pendingAction.action) }}</dd>
+          <dt>当前状态</dt>
+          <dd>{{ statusLabel(pendingAction.item.status) }}</dd>
+        </dl>
+        <p class="modal-note">
+          操作由 Worker 在目标机上执行并回读状态确认；失败会明确报错，不会假报成功。每次操作都会记审计。
+        </p>
+        <div class="modal-actions">
+          <button class="btn" type="button" @click="cancelAction">取消</button>
+          <button
+            class="btn"
+            :class="
+              pendingAction.action === 'stop' || pendingAction.action === 'disable'
+                ? 'btn-danger-solid'
+                : 'btn-primary'
+            "
+            type="button"
+            @click="confirmAction"
+          >
+            确认{{ ACTION_LABELS[pendingAction.action] }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Log tail drawer: bounded lines/bytes, paged backwards from tail. -->
+    <div v-if="logsItem" class="modal-backdrop" role="presentation">
+      <div class="modal modal-logs" role="dialog" aria-modal="true" aria-labelledby="ops-logs-title">
+        <h2 id="ops-logs-title" class="modal-title">
+          日志：{{ logsItem.name }}
+          <span class="mono modal-subtitle">{{ logsItem.effective_name || logsItem.raw_name }}</span>
+        </h2>
+        <div class="logs-toolbar">
+          <label class="field-inline">
+            行数
+            <select v-model.number="logsLines" class="field-input" @change="logsOffset = 0; loadLogs()">
+              <option :value="100">100</option>
+              <option :value="200">200</option>
+              <option :value="500">500</option>
+              <option :value="1000">1000</option>
+            </select>
+          </label>
+          <label v-if="logsItem.effective_source === 'supervisor'" class="field-inline">
+            流
+            <select v-model="logsStream" class="field-input" @change="logsOffset = 0; loadLogs()">
+              <option value="stdout">stdout</option>
+              <option value="stderr">stderr</option>
+            </select>
+          </label>
+          <button class="btn btn-small" type="button" :disabled="logsLoading" @click="logsPage(1)">
+            更旧一页
+          </button>
+          <button
+            class="btn btn-small"
+            type="button"
+            :disabled="logsLoading || logsOffset === 0"
+            @click="logsPage(-1)"
+          >
+            更新一页
+          </button>
+          <button class="btn btn-small" type="button" :disabled="logsLoading" @click="loadLogs">
+            {{ logsLoading ? '读取中…' : '刷新' }}
+          </button>
+          <span class="logs-meta">
+            <template v-if="logsOffset > 0">已往前翻 {{ logsOffset }} 行</template>
+            <template v-if="logsResult"> · 本页 {{ logsResult.lines_returned }} 行</template>
+          </span>
+        </div>
+        <p v-if="logsResult?.truncated" class="ops-message warn">
+          日志过长，已按字节上限截断，只保留最新部分。
+        </p>
+        <p v-if="logsError" class="ops-message bad" role="alert">{{ logsError }}</p>
+        <pre v-if="logsResult" class="logs-output">{{ logsResult.output || '（无日志输出）' }}</pre>
+        <p v-else-if="logsLoading" class="logs-empty">读取中…</p>
+        <div class="modal-actions">
+          <button class="btn" type="button" @click="closeLogs">关闭</button>
+        </div>
+      </div>
+    </div>
   </section>
 </template>
 
@@ -796,7 +1127,7 @@ onBeforeUnmount(() => {
 }
 
 .col-actions {
-  width: 230px;
+  width: 340px;
 }
 
 .row-actions {
@@ -903,5 +1234,123 @@ onBeforeUnmount(() => {
 .btn-small {
   padding: 5px 10px;
   font-size: 12px;
+}
+
+.btn-danger {
+  color: #b03030;
+  border-color: #f0c4c4;
+}
+
+.btn-danger-solid {
+  border-color: #d64545;
+  background: #d64545;
+  color: #fff;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+  z-index: 50;
+}
+
+.modal {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 20px 22px;
+  background: #fff;
+  border-radius: 8px;
+}
+
+.modal-logs {
+  width: min(880px, calc(100vw - 32px));
+}
+
+.modal-title {
+  margin: 0 0 14px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.modal-subtitle {
+  margin-left: 8px;
+  color: #909399;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.modal-facts {
+  display: grid;
+  grid-template-columns: 80px 1fr;
+  gap: 8px 14px;
+  margin: 0 0 12px;
+  font-size: 13px;
+}
+
+.modal-facts dt {
+  color: #606266;
+}
+
+.modal-facts dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+.modal-note {
+  margin: 0 0 16px;
+  color: #606266;
+  font-size: 13px;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.logs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.field-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #606266;
+}
+
+.logs-meta {
+  color: #909399;
+  font-size: 12px;
+}
+
+.logs-output {
+  max-height: 55vh;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  background: #1f2430;
+  color: #e6e9f0;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.logs-empty {
+  color: #909399;
+  font-size: 13px;
 }
 </style>

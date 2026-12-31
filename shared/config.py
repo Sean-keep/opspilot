@@ -111,6 +111,15 @@ class Settings(BaseSettings):
     #: same value, or a plan the API accepted will be refused at execution.
     allowed_write_prefixes: str = ""
 
+    #: Exact service names exempted from the 运维管理 critical-service
+    #: never-operate list (ssh/docker/databases/OpsPilot itself/…),
+    #: comma-separated, e.g. ``redis-server,nginx``. Exact names only —
+    #: a wildcard here would unlock the whole list with one character, so
+    #: it is rejected at startup. The API and every worker must be given
+    #: the same value: the API refuses early, the worker re-checks before
+    #: executing, and a mismatch means queued work is refused at run time.
+    ops_operate_critical_allowlist: str = ""
+
     # -- retention -------------------------------------------------------
     log_retention_days: int = Field(default=30, ge=1, le=3650)
     log_max_bytes_per_run: int = Field(default=10 * 1024 * 1024, ge=1024)
@@ -137,6 +146,21 @@ class Settings(BaseSettings):
         for part in v.split(","):
             if part.strip():
                 _normalise_write_prefix(part)
+        return v
+
+    @field_validator("ops_operate_critical_allowlist")
+    @classmethod
+    def _check_critical_allowlist(cls, v: str) -> str:
+        """Exact names only; refuse wildcards and shell-shaped entries."""
+        for part in v.split(","):
+            entry = part.strip()
+            if not entry:
+                continue
+            if any(ch in entry for ch in "*?[] \t\n\r;|&$`'\"<>()"):
+                raise ValueError(
+                    f"ops critical allowlist entry {entry!r} must be one exact "
+                    "service name (no wildcards, spaces, or shell characters)"
+                )
         return v
 
     @model_validator(mode="after")
@@ -234,6 +258,14 @@ class Settings(BaseSettings):
 
     def healthcheck_cidrs(self) -> tuple[str, ...]:
         return tuple(c.strip() for c in self.healthcheck_allowed_cidrs.split(",") if c.strip())
+
+    def ops_critical_allowlist(self) -> frozenset[str]:
+        """Exact names exempt from the 运维管理 critical-service list."""
+        return frozenset(
+            entry.strip()
+            for entry in self.ops_operate_critical_allowlist.split(",")
+            if entry.strip()
+        )
 
     def write_prefixes(self) -> tuple[str, ...]:
         """The write allowlist to enforce.

@@ -426,18 +426,26 @@ export interface RollbackCreateBody {
 }
 
 // ---------------------------------------------------------------------------
-// 运维管理: read-only discovery of systemd / Supervisor / cron / Python tasks
+// 运维管理: discovery of systemd / Supervisor / cron / Python tasks, plus
+// operator-only restart/stop/disable/enable and bounded log tails.
 // ---------------------------------------------------------------------------
 
 export type OpsSource = 'systemd' | 'supervisor' | 'cron' | 'python'
+export type OpsAction = 'restart' | 'stop' | 'disable' | 'enable'
 
 /**
  * One discovered task. `detail.command` is a full command line and is only
  * populated for operator-level callers — for a viewer the backend blanks it
  * and sets `detail.command_masked`. Never render a command from anywhere
  * else (raw_name deliberately does not embed one).
+ *
+ * Operate/logs requests name the task only by the opaque `ops_task_id`;
+ * the backend resolves the real unit/program from its snapshot. The
+ * capability fields are computed server-side with the same rules the
+ * worker enforces, so a disabled button always matches a refused request.
  */
 export interface OpsTaskOut {
+  ops_task_id: string
   source: OpsSource
   raw_name: string
   /** Effective display name: custom_name when set, else default_name. */
@@ -449,6 +457,13 @@ export interface OpsTaskOut {
   uptime_seconds: number | null
   next_run_at: string | null
   detail: Record<string, unknown>
+  operate_actions: OpsAction[]
+  operate_blocked_reason: string
+  logs_available: boolean
+  logs_blocked_reason: string
+  /** What an operation would act on (python -> its systemd unit). */
+  effective_source: string
+  effective_name: string
 }
 
 export interface OpsTaskListOut {
@@ -483,4 +498,45 @@ export interface OpsRenameOut {
   raw_name: string
   custom_name: string
   name: string
+}
+
+export interface OpsActionBody {
+  server_id: number
+  ops_task_id: string
+  action: OpsAction
+  /** Second confirmation, enforced by the backend as well as the dialog. */
+  confirm: true
+}
+
+export interface OpsLogsBody {
+  server_id: number
+  ops_task_id: string
+  lines: number
+  offset: number
+  stream: 'stdout' | 'stderr'
+}
+
+/** A queued operate/logs job. Queued is not done — poll the result. */
+export interface OpsJobAccepted {
+  task_id: number
+  kind: 'ops.action' | 'ops.logs'
+  status: 'queued'
+  server_id: number
+  source: OpsSource
+  raw_name: string
+  action: string
+}
+
+export interface OpsResultOut {
+  task_id: number
+  kind: 'ops.action' | 'ops.logs'
+  status: 'queued' | 'running' | 'success' | 'failure' | 'denied' | 'cancelled'
+  server_id: number | null
+  source: string
+  raw_name: string
+  action: string
+  detail: string
+  output: string
+  truncated: boolean
+  lines_returned: number
 }

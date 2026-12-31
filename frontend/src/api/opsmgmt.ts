@@ -1,14 +1,26 @@
 /**
  * Ops-management (运维管理) endpoints: read the discovery snapshot, queue a
- * refresh, rename a task.
+ * refresh, rename a task, operate (restart/stop/disable/enable), tail logs.
  *
- * Read-only by design — there is no start/stop/delete call to make here.
- * Refresh only enqueues a task; the Worker does the SSH collection and the
- * snapshot lands asynchronously, so callers poll `listOpsTasks` for a new
- * `collected_at` instead of assuming the POST collected anything.
+ * Operate/logs only enqueue a job for the Worker; the POST returning 202
+ * means queued, never done. Callers poll `getOpsResult` until a terminal
+ * status and show the verified outcome — including failure with the
+ * remote stderr — instead of assuming the click worked.
+ *
+ * Targets are named only by the opaque `ops_task_id` from the list; no
+ * unit/program name ever goes on the wire from here.
  */
 import { api } from '@/api/client'
-import type { OpsRenameBody, OpsRenameOut, OpsTaskListOut, TaskOut } from '@/types/api'
+import type {
+  OpsActionBody,
+  OpsJobAccepted,
+  OpsLogsBody,
+  OpsRenameBody,
+  OpsRenameOut,
+  OpsResultOut,
+  OpsTaskListOut,
+  TaskOut,
+} from '@/types/api'
 
 export interface OpsTaskQuery {
   serverId: number
@@ -39,4 +51,19 @@ export function refreshOpsServer(serverId: number): Promise<TaskOut> {
 /** Set a display name, or restore the default with an empty custom_name. */
 export function renameOpsTask(body: OpsRenameBody): Promise<OpsRenameOut> {
   return api.put<OpsRenameOut>('/api/v1/ops/tasks/name', body)
+}
+
+/** Queue one restart/stop/disable/enable; poll getOpsResult for the outcome. */
+export function operateOpsTask(body: OpsActionBody): Promise<OpsJobAccepted> {
+  return api.post<OpsJobAccepted>('/api/v1/ops/actions', body)
+}
+
+/** Queue one bounded log-tail page; poll getOpsResult for the output. */
+export function requestOpsLogs(body: OpsLogsBody): Promise<OpsJobAccepted> {
+  return api.post<OpsJobAccepted>('/api/v1/ops/logs', body)
+}
+
+/** Outcome of one operate/logs job (queued/running until terminal). */
+export function getOpsResult(taskId: number): Promise<OpsResultOut> {
+  return api.get<OpsResultOut>(`/api/v1/ops/results/${taskId}`)
 }

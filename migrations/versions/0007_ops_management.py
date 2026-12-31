@@ -111,11 +111,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("ix_ops_task_names_server_id", table_name="ops_task_names")
+    # FK indexes cannot be dropped individually while the constraints
+    # exist (MySQL 1553); dropping the tables takes them with it.
     op.drop_table("ops_task_names")
     op.drop_index(
         "ix_ops_task_snapshots_server_collected", table_name="ops_task_snapshots"
     )
-    op.drop_index("ix_ops_task_snapshots_task_id", table_name="ops_task_snapshots")
-    op.drop_index("ix_ops_task_snapshots_server_id", table_name="ops_task_snapshots")
     op.drop_table("ops_task_snapshots")

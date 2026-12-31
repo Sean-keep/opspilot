@@ -67,7 +67,18 @@ IDEMPOTENCY_SCOPE = "POST /api/v1/tasks"
 #: ignores is a task that sits in the queue forever, which is worse than a
 #: rejection at submit time.
 TASK_KINDS: frozenset[str] = frozenset(
-    {"server.check", "app.deploy", "app.rollback", "template.apply", "ops.discover"}
+    {
+        "server.check",
+        "app.deploy",
+        "app.rollback",
+        "template.apply",
+        "ops.discover",
+        # Enqueued only by the ops-management router after snapshot
+        # resolution + critical-service checks; the generic POST /tasks
+        # endpoint deliberately does not accept these kinds.
+        "ops.action",
+        "ops.logs",
+    }
 )
 
 

@@ -88,6 +88,11 @@ KIND_PERMISSIONS: dict[str, str] = {
     # stores full command lines server-side. A viewer holding ops.read +
     # task.create must not be able to trigger a collection.
     "ops.discover": "ops.refresh",
+    # NOTE: ops.action / ops.logs are intentionally absent. They are
+    # enqueued only by the ops-management router, which resolves the
+    # target from the discovery snapshot and applies the critical-service
+    # list; accepting them here would let a caller name a unit directly
+    # in params and skip both checks.
 }
 
 #: Categories whose templates reconfigure a shared service; mirrors

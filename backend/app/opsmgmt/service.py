@@ -15,21 +15,31 @@ command line, which can carry paths, arguments and occasionally secrets
 that redaction did not recognise. It is returned only to operator-level
 callers (``ops.refresh`` or ``ops.rename``); a viewer with ``ops.read``
 gets the task, its schedule and its status, but not the command.
+
+Operate/logs target resolution also lives here: the frontend passes back
+only the opaque ``ops_task_id`` from the list, and
+:meth:`OpsMgmtService.resolve_task` finds the real unit/program in this
+server's latest good snapshot. A name that is not in the snapshot —
+forged, stale, or from another server — resolves to nothing.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
+from shared.ops_actions import capabilities_for, make_ops_task_id
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.audit.service import RESULT_SUCCESS, write_audit
 from backend.app.core.errors import NotFound
+from backend.app.core.settings import get_settings
 from backend.app.inventory.models import Server
 from backend.app.opsmgmt.models import (
     OPS_SOURCES,
     SNAPSHOT_FAILED,
+    OpsActionResult,
     OpsTaskName,
     OpsTaskSnapshot,
 )
@@ -42,10 +52,12 @@ def merge_items(
     payload_items: list[dict[str, Any]],
     names: dict[tuple[str, str], str],
     *,
+    server_id: int = 0,
     source: str | None = None,
     status: str | None = None,
     q: str | None = None,
     can_see_command: bool = False,
+    allow_critical: frozenset[str] = frozenset(),
 ) -> tuple[list[OpsTaskOut], dict[str, Any]]:
     """Snapshot items + rename registry → API items and overview counts.
 
@@ -72,8 +84,18 @@ def merge_items(
             detail["command"] = ""
             detail["command_masked"] = True
 
+        # Capabilities are computed from the *unmasked* detail: a python
+        # task's owning unit decides operability, and masking only ever
+        # blanks the command line.
+        caps = capabilities_for(
+            item_source,
+            raw_name,
+            dict(raw.get("detail") or {}),
+            allow_critical=allow_critical,
+        )
         merged.append(
             OpsTaskOut(
+                ops_task_id=make_ops_task_id(server_id, item_source, raw_name),
                 source=item_source,
                 raw_name=raw_name,
                 name=custom_name or default_name,
@@ -84,6 +106,12 @@ def merge_items(
                 uptime_seconds=raw.get("uptime_seconds"),
                 next_run_at=raw.get("next_run_at"),
                 detail=detail,
+                operate_actions=list(caps["operate_actions"]),
+                operate_blocked_reason=str(caps["operate_blocked_reason"]),
+                logs_available=bool(caps["logs_available"]),
+                logs_blocked_reason=str(caps["logs_blocked_reason"]),
+                effective_source=str(caps["effective_source"]),
+                effective_name=str(caps["effective_name"]),
             )
         )
 
@@ -156,10 +184,12 @@ class OpsMgmtService:
         items, counts = merge_items(
             [dict(i) for i in payload_items if isinstance(i, dict)],
             self._names_for(server_id),
+            server_id=server_id,
             source=source,
             status=status,
             q=q,
             can_see_command=can_see_command,
+            allow_critical=get_settings().ops_critical_allowlist(),
         )
         source_errors = {str(k): str(v) for k, v in dict(payload.get("errors") or {}).items()}
         return OpsTaskListOut(
@@ -239,6 +269,33 @@ class OpsMgmtService:
             name=effective,
         )
 
+    # ------------------------------------------------------------------
+    # Operate / logs target resolution + results
+    # ------------------------------------------------------------------
+    def resolve_task(self, server_id: int, ops_task_id: str) -> ResolvedOpsTask | None:
+        """Find the discovered task an opaque id refers to, or ``None``.
+
+        Only the latest good snapshot for *this* server is searched: an
+        id from another server, an older snapshot, or thin air matches
+        nothing, and the caller refuses instead of guessing a target.
+        """
+        self.require_server(server_id)
+        snapshot = self._latest_snapshot(server_id, include_failed=False)
+        if snapshot is None:
+            return None
+        payload = dict(snapshot.payload_json or {})
+        return _resolve_in_items(
+            server_id,
+            list(payload.get("items") or []),
+            self._names_for(server_id),
+            ops_task_id,
+        )
+
+    def result_for_task(self, task_id: int) -> OpsActionResult | None:
+        return self.session.scalar(
+            select(OpsActionResult).where(OpsActionResult.task_id == task_id)
+        )
+
     def _default_name_for(self, server_id: int, source: str, raw_name: str) -> str:
         snapshot = self._latest_snapshot(server_id, include_failed=False)
         payload = dict(snapshot.payload_json or {}) if snapshot else {}
@@ -250,3 +307,40 @@ class OpsMgmtService:
             ):
                 return str(raw.get("default_name") or raw_name)
         return raw_name
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedOpsTask:
+    """A discovered task resolved server-side from its opaque id."""
+
+    server_id: int
+    source: str
+    raw_name: str
+    name: str
+    detail: dict[str, Any]
+
+
+def _resolve_in_items(
+    server_id: int,
+    payload_items: list[Any],
+    names: dict[tuple[str, str], str],
+    ops_task_id: str,
+) -> ResolvedOpsTask | None:
+    for raw in payload_items:
+        if not isinstance(raw, dict):
+            continue
+        source = str(raw.get("source") or "")
+        raw_name = str(raw.get("raw_name") or "")
+        if source not in OPS_SOURCES or not raw_name:
+            continue
+        if make_ops_task_id(server_id, source, raw_name) != ops_task_id:
+            continue
+        custom = names.get((source, raw_name), "")
+        return ResolvedOpsTask(
+            server_id=server_id,
+            source=source,
+            raw_name=raw_name,
+            name=custom or str(raw.get("default_name") or raw_name),
+            detail=dict(raw.get("detail") or {}),
+        )
+    return None
