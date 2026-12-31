@@ -14,6 +14,7 @@ from fastapi import Depends, Query, Response, status
 from backend.app.api.routing import AppRouter
 from backend.app.auth.deps import DbSession, require_permission
 from backend.app.auth.models import User
+from backend.app.auth.service import AuthService
 from backend.app.inventory.schemas import (
     FactsOut,
     HostKeyAcceptRequest,
@@ -63,7 +64,10 @@ def create_server(
     service: ServiceDep,
 ) -> ServerOut:
     """Register a host. The host key is left unverified on purpose."""
-    return service.to_out(service.create(payload, actor_id=user.id))
+    return service.to_out(service.create(
+        payload, actor_id=user.id,
+        actor_permissions=AuthService(service.session).permissions_for(user),
+    ))
 
 
 @router.get("/{server_id}", response_model=ServerOut)
@@ -79,7 +83,10 @@ def update_server(
     service: ServiceDep,
 ) -> ServerOut:
     """Edit a host. Changing the address drops the host-key pin."""
-    return service.to_out(service.update(server_id, payload, actor_id=user.id))
+    return service.to_out(service.update(
+        server_id, payload, actor_id=user.id,
+        actor_permissions=AuthService(service.session).permissions_for(user),
+    ))
 
 
 @router.delete("/{server_id}", response_model=ServerOut)

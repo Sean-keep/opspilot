@@ -13,6 +13,12 @@ Two rules are enforced here and not merely documented:
 
 * work is only enqueued when the host key state is ``verified`` and a usable
   ``ssh_key`` credential is bound;
+* binding a credential (create, or changing ``credential_id`` on update)
+  requires the actor to own it, hold a grant, or be privileged — a bare
+  ``credential_id`` must not let an operator borrow someone else's root
+  key. An unchanged binding is not re-validated, so editing other fields
+  of a server whose key predates ownership (or was granted then revoked)
+  keeps working; only *new* borrowing is gated;
 * the host key pin is dropped when the address changes, so a new endpoint is
   treated as a new host.
 """
@@ -181,13 +187,19 @@ class InventoryService:
     # ------------------------------------------------------------------
     # Writes
     # ------------------------------------------------------------------
-    def create(self, payload: ServerCreate, *, actor_id: int | None = None) -> Server:
+    def create(
+        self, payload: ServerCreate, *, actor_id: int | None = None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
+    ) -> Server:
         existing = self.session.scalar(select(Server).where(Server.name == payload.name))
         if existing is not None:
             raise ValidationError(f"server name {payload.name!r} is already taken")
 
         if payload.credential_id is not None:
-            self._require_usable_credential(payload.credential_id)
+            CredentialService(self.session, self.settings).require_ssh_credential(
+                payload.credential_id, actor_id=actor_id,
+                actor_permissions=actor_permissions,
+            )
 
         row = Server(
             name=payload.name,
@@ -226,6 +238,7 @@ class InventoryService:
         payload: ServerUpdate,
         *,
         actor_id: int | None = None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
     ) -> Server:
         row = self.require(server_id)
         changed: dict[str, Any] = {}
@@ -244,8 +257,16 @@ class InventoryService:
             _validate_user(payload.ssh_user)
             changed["ssh_user"] = {"from": row.ssh_user, "to": payload.ssh_user}
             row.ssh_user = payload.ssh_user
-        if payload.credential_id is not None:
-            self._require_usable_credential(payload.credential_id)
+        if payload.credential_id is not None and payload.credential_id != row.credential_id:
+            # Only a *change* is new borrowing and gets the ownership
+            # gate. Re-sending the bound id (a form round-trip) or editing
+            # other fields must not break servers bound before ownership
+            # existed, or whose grant was later revoked — revoking stops
+            # new bindings, it does not unbind running servers.
+            CredentialService(self.session, self.settings).require_ssh_credential(
+                payload.credential_id, actor_id=actor_id,
+                actor_permissions=actor_permissions,
+            )
             changed["credential_id"] = {"from": row.credential_id, "to": payload.credential_id}
             row.credential_id = payload.credential_id
         if payload.description is not None:

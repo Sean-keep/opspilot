@@ -117,7 +117,11 @@ def rotate_credential(
     user: CanUpdateCredential,
     service: ServiceDep,
 ) -> CredentialOut:
-    """Replace the payload, keeping ``secret_ref`` stable."""
+    """Replace the payload, keeping ``secret_ref`` stable.
+
+    Owner/privileged only, every kind: rotating someone else's ssh_key
+    would silently rekey every server bound to it.
+    """
     service.require_bundle_manager(
         credential_id, actor_id=user.id,
         actor_permissions=AuthService(service.session).permissions_for(user),
@@ -164,7 +168,11 @@ def grant_config_ref(
     user: CanUpdateCredential,
     service: ServiceDep,
 ) -> CredentialOut:
-    """Grant one user the right to borrow this env_file bundle."""
+    """Grant one user the right to borrow this credential.
+
+    ``env_file`` bundles (via ``config_ref``) and ``ssh_key`` credentials
+    (via server binding) alike; owner/privileged only.
+    """
     row = service.grant_config_ref(
         credential_id, user_id=payload.user_id, actor_id=user.id,
         actor_permissions=AuthService(service.session).permissions_for(user),

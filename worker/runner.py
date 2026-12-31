@@ -62,7 +62,7 @@ from shared.task_protocol import (
     RUN_EXECUTING,
     RUN_FAILED,
     RUN_SUCCESS,
-    RUN_TERMINAL,
+    RUN_UNKNOWN,
     RUN_VERIFYING,
     RUN_WAITING,
     Task,
@@ -99,6 +99,15 @@ SUPPORTED_KINDS = frozenset(
         "ops.logs",
     }
 )
+
+#: Terminal run states a worker may settle a deployment record from.
+#: Deliberately narrower than ``RUN_TERMINAL``: ``UNKNOWN`` is terminal
+#: for scheduling, but it awaits a human verdict. Lease recovery parks a
+#: run there with ``lease_owner=""`` and the attempt unchanged, so
+#: treating it as settleable would let the zombie worker that ran that
+#: attempt settle the record and release the environment mutex,
+#: bypassing the verdict entirely.
+RUN_SETTLEABLE = frozenset({RUN_SUCCESS, RUN_FAILED, RUN_CANCELLED})
 
 
 class RunBlocked(Exception):
@@ -253,9 +262,12 @@ class Runner:
         is gone — the caller must then write nothing.
 
         ``settle=True`` is for deployment-record settlement, which also
-        runs *after* this run reached a terminal state (lease already
-        released): then attempt must still match and the owner must be
-        us or nobody. A different owner, or a newer attempt, refuses.
+        runs *after* this run reached a settleable terminal state (lease
+        already released): then attempt must still match and the owner
+        must be us or nobody. A different owner, or a newer attempt,
+        refuses. ``UNKNOWN`` never passes, even at the same attempt with
+        no owner — that is exactly the row lease recovery leaves behind,
+        and only a human verdict may move it (see ``RUN_SETTLEABLE``).
         """
         expected = attempt if attempt is not None else self._attempt
         conditions = [TaskRun.id == run_id]
@@ -266,7 +278,7 @@ class Runner:
                 or_(
                     (TaskRun.status.in_(sorted(RUN_ACTIVE)))
                     & (TaskRun.lease_owner == self.worker_id),
-                    (TaskRun.status.in_(sorted(RUN_TERMINAL)))
+                    (TaskRun.status.in_(sorted(RUN_SETTLEABLE)))
                     & (TaskRun.lease_owner.in_([self.worker_id, ""])),
                 )
             )
@@ -483,7 +495,7 @@ class Runner:
         # worker still owns the verdict; the record stays non-terminal
         # and keeps blocking the environment until then.
         self.session.expire(run)
-        if run.status not in (RUN_SUCCESS, RUN_FAILED, RUN_CANCELLED):
+        if run.status not in RUN_SETTLEABLE:
             return
         status = {
             RUN_SUCCESS: "SUCCEEDED",
@@ -1843,9 +1855,10 @@ class Runner:
             return False
         if run is not None:
             # Settle fence, same transaction as the record update: the
-            # reporting run must be ours-and-active, or terminal with
-            # our attempt and no other owner. A zombie from an older
-            # attempt settles nothing.
+            # reporting run must be ours-and-active, or settleable-
+            # terminal (never UNKNOWN) with our attempt and no other
+            # owner. A zombie from an older attempt — or the zombie
+            # whose attempt recovery parked in UNKNOWN — settles nothing.
             with self._fence(
                 run.id, self._expected_attempt(run), settle=True
             ) as owned:
@@ -1888,6 +1901,19 @@ class Runner:
 
         task_id: Any = row["task_id"]
         statuses: list[str] = []
+        if run_id is not None:
+            # The reporting run is excluded from the fold below (its
+            # claimed verdict stands in while it is still active), but
+            # an UNKNOWN reporting run must block settlement, not be
+            # silently replaced by that claim. Checked here as well as
+            # in the settle fence so no caller can settle past a human
+            # verdict by reaching this transaction unfenced.
+            reporting: Any = self.session.execute(
+                text("SELECT status FROM ops_task_runs WHERE id = :rid"),
+                {"rid": int(run_id)},
+            ).scalar_one_or_none()
+            if reporting is not None and str(reporting) == RUN_UNKNOWN:
+                statuses.append(RUN_UNKNOWN)
         if task_id is not None:
             for other_id, other_status in self.session.execute(
                 text(
@@ -1908,9 +1934,10 @@ class Runner:
             }.get(status, RUN_FAILED)
         )
 
-        if any(s not in RUN_TERMINAL or s == "UNKNOWN" for s in statuses):
-            # Other targets still in flight (or awaiting a human verdict
-            # on UNKNOWN): stay RUNNING and keep blocking the environment.
+        if any(s not in RUN_SETTLEABLE for s in statuses):
+            # Other targets still in flight (or a run awaiting a human
+            # verdict on UNKNOWN): stay RUNNING and keep blocking the
+            # environment.
             self.session.execute(
                 text(
                     """

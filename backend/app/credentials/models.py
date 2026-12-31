@@ -49,6 +49,21 @@ CREDENTIAL_KINDS = (CRED_SSH_KEY, CRED_SSH_PASSWORD, CRED_SUDO_PASSWORD, CRED_EN
 #: Kinds a ``config_ref`` is allowed to resolve to.
 CONFIG_REF_KINDS = frozenset({CRED_ENV_FILE})
 
+#: Kinds a server may bind as its SSH credential. ``ssh_key`` only: the
+#: Worker's credential loader refuses anything else (it stages a private
+#: key file), and ``require_checkable`` already demanded ``ssh_key``, so
+#: binding e.g. ``ssh_password`` only ever produced a host that could
+#: never run. If password auth is ever added to the Worker, widen this
+#: and :data:`GRANTABLE_KINDS` together.
+SSH_BINDING_KINDS = frozenset({CRED_SSH_KEY})
+
+#: Kinds whose *borrow* rights can be granted to another user through
+#: ``config_ref_user_ids`` — exactly the kinds some path lets a non-owner
+#: borrow (``env_file`` via ``config_ref``, ``ssh_key`` via server
+#: binding). Granting a kind nobody can borrow would be dead config that
+#: silently goes live if that kind becomes borrowable later.
+GRANTABLE_KINDS = frozenset({CRED_ENV_FILE, CRED_SSH_KEY})
+
 CREDENTIAL_ACTIVE = "active"
 CREDENTIAL_RETIRED = "retired"
 CREDENTIAL_STATUSES = (CREDENTIAL_ACTIVE, CREDENTIAL_RETIRED)
@@ -81,11 +96,13 @@ class Credential(Base, TimestampMixin):
 
     used_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
-    # Ownership binding for config_ref bundles: who may borrow this bundle
-    # through an environment / template apply. NULL = legacy row created
+    # Ownership binding: who may borrow this credential — an ``env_file``
+    # bundle through an environment / template apply ``config_ref``, or an
+    # ``ssh_key`` by binding it to a server. NULL = legacy row created
     # before ownership existed; only a privileged holder (credential.delete,
     # admin by default) may use or claim it. ``config_ref_user_ids`` is the
-    # explicit per-bundle grant list (user ids) the owner/privileged added.
+    # explicit per-credential grant list (user ids) the owner/privileged
+    # added; despite the name it now covers SSH borrowing too.
     owner_user_id: Mapped[int | None] = mapped_column(
         BigIntPk, ForeignKey("ops_users.id", ondelete="SET NULL"), nullable=True, index=True
     )
