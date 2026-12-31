@@ -64,6 +64,7 @@ from shared.templates import (
     SERVER_VALUE_KEYS,
     TemplateApplyParams,
     TemplateError,
+    TemplateSpec,
     plan_template_apply,
 )
 from sqlalchemy import func, select, text
@@ -313,6 +314,13 @@ class Runner:
             )
             yield ctx, self._make_port()
 
+    def _require_active_server(self, server: dict[str, Any]) -> None:
+        if server.get("status") != "active":
+            raise RunBlocked(
+                f"server {server.get('id')} is {server.get('status')!r}, not active; "
+                "refusing to run queued work against it"
+            )
+
     def _require_verified_host(self, run: TaskRun, server: dict[str, Any]) -> None:
         if server.get("host_key_state") != "verified" or not server.get("host_key_fingerprint"):
             raise RunBlocked(
@@ -332,6 +340,7 @@ class Runner:
             return self._fail(run, f"server {run.server_id} no longer exists")
 
         try:
+            self._require_active_server(server)
             self._require_verified_host(run, server)
         except RunBlocked as exc:
             detail = redact_text(str(exc))
@@ -430,7 +439,9 @@ class Runner:
         server = self._load_server(run.server_id)
         if server is None:
             raise RunBlocked(f"server {run.server_id} no longer exists")
+        self._require_active_server(server)
         self._require_verified_host(run, server)
+        self._verify_deployment_record(claimed, run, params, inputs)
 
         self._deployment_started(deployment_id, run.id)
         self.log(
@@ -522,7 +533,9 @@ class Runner:
         server = self._load_server(run.server_id)
         if server is None:
             raise RunBlocked(f"server {run.server_id} no longer exists")
+        self._require_active_server(server)
         self._require_verified_host(run, server)
+        self._verify_published_template(payload)
 
         ref = payload.template
         try:
@@ -671,6 +684,119 @@ class Runner:
             .limit(1)
         ).one()
 
+
+    # -- execution-time re-verification (raw SQL; ORM models live in the API) --
+    def _verify_published_template(self, payload: TemplateApplyParams) -> None:
+        """The task body must be the catalog's published body, byte for byte.
+
+        The API rebuilds params from the catalog, but a task row is just a
+        row: anything that can write one (or an old queued row from before
+        the API gate existed) must not be able to hand the worker a
+        self-authored spec under a published name. Status may be PUBLISHED
+        or DEPRECATED (queued before deprecation); the checksum, spec and
+        inputs schema must equal the catalog row's.
+        """
+        ref = payload.template
+        row = self.session.execute(
+            text(
+                """
+                SELECT v.status, v.checksum, v.spec_json, v.inputs_schema_json
+                  FROM ops_template_versions v
+                  JOIN ops_templates t ON t.id = v.template_id
+                 WHERE t.name = :name AND v.version = :version
+                """
+            ),
+            {"name": ref.name, "version": ref.version},
+        ).mappings().first()
+        if row is None:
+            raise RunBlocked(
+                f"template {ref.name!r} {ref.version!r} is not in the catalog; "
+                "refusing to run a body the catalog never published"
+            )
+        if row["status"] not in ("PUBLISHED", "DEPRECATED"):
+            raise RunBlocked(
+                f"template {ref.name!r} {ref.version!r} is {row['status']}; "
+                "only a published version may run"
+            )
+        if str(row["checksum"]) != ref.checksum:
+            raise RunBlocked(
+                f"template {ref.name!r} {ref.version!r} checksum does not match "
+                "the catalog; refusing to run"
+            )
+        catalog_spec = row["spec_json"]
+        catalog_schema = row["inputs_schema_json"]
+        if isinstance(catalog_spec, str):
+            catalog_spec = json.loads(catalog_spec)
+        if isinstance(catalog_schema, str):
+            catalog_schema = json.loads(catalog_schema)
+        # Both sides normalised the same way: the catalog row holds the raw
+        # parsed YAML (lists, omitted defaults), the payload a validated
+        # model (tuples, defaults filled). Comparing raw to normalised would
+        # refuse every legitimate run.
+        try:
+            catalog_normalised = TemplateSpec.model_validate(
+                dict(catalog_spec or {})
+            ).model_dump(mode="json")
+        except Exception:
+            catalog_normalised = None
+        if catalog_normalised != payload.spec.model_dump(mode="json"):
+            raise RunBlocked(
+                f"template {ref.name!r} {ref.version!r} spec does not match "
+                "the catalog body; refusing to run"
+            )
+        if dict(catalog_schema or {}) != dict(payload.inputs_schema):
+            raise RunBlocked(
+                f"template {ref.name!r} {ref.version!r} inputs schema does not "
+                "match the catalog body; refusing to run"
+            )
+
+    def _verify_deployment_record(
+        self, claimed: ClaimedRun, run: TaskRun, params: dict[str, Any], inputs: Any
+    ) -> None:
+        """A deploy task must be the task its deployment record points at.
+
+        ``deployment_id``/``config_ref`` in a hand-built task used to be taken
+        on faith, which let a forged task borrow another environment's secret
+        bundle. The record must exist, name this task, agree on kind and
+        release, and the config_ref must be the environment's own.
+        """
+        deployment_id = int(params.get("deployment_id") or 0)
+        if not deployment_id:
+            raise RunBlocked("deploy task carries no deployment_id; refusing to run")
+        row = self.session.execute(
+            text(
+                """
+                SELECT d.kind, d.release_id, d.task_id, e.config_ref
+                  FROM ops_deployments d
+                  JOIN ops_app_environments e ON e.id = d.environment_id
+                 WHERE d.id = :id
+                """
+            ),
+            {"id": deployment_id},
+        ).mappings().first()
+        if row is None:
+            raise RunBlocked(f"deployment {deployment_id} does not exist; refusing to run")
+        if row["task_id"] is not None and int(row["task_id"]) != int(run.task_id):
+            raise RunBlocked(
+                f"deployment {deployment_id} belongs to task {row['task_id']}, "
+                f"not task {run.task_id}; refusing to run"
+            )
+        expected_kind = "ROLLBACK" if claimed.kind == "app.rollback" else "DEPLOY"
+        if str(row["kind"]) != expected_kind:
+            raise RunBlocked(
+                f"deployment {deployment_id} is a {row['kind']}, not a {expected_kind}"
+            )
+        if str(row["release_id"]) != str(inputs.release_id):
+            raise RunBlocked(
+                f"deployment {deployment_id} release {row['release_id']!r} does not "
+                f"match the task release {inputs.release_id!r}"
+            )
+        task_ref = self._config_ref(params, dict(params.get("deploy") or {}))
+        if task_ref != str(row["config_ref"] or ""):
+            raise RunBlocked(
+                "config_ref does not match the deployment environment; refusing to run"
+            )
+
     # -- deployment record (raw SQL: the ORM models live in the API) ------
     @staticmethod
     def _config_ref(params: dict[str, Any], deploy: dict[str, Any]) -> str:
@@ -691,10 +817,16 @@ class Runner:
         """
         if not ref:
             return {}
-        payload: str | None = self.session.execute(
-            text("SELECT payload_encrypted FROM ops_credentials WHERE secret_ref = :ref"),
+        cred_row = self.session.execute(
+            text(
+                "SELECT payload_encrypted, status FROM ops_credentials "
+                "WHERE secret_ref = :ref"
+            ),
             {"ref": ref},
-        ).scalar_one_or_none()
+        ).mappings().first()
+        if cred_row is not None and cred_row["status"] != "active":
+            raise RunBlocked(f"config_ref {ref!r} points at a retired credential")
+        payload = str(cred_row["payload_encrypted"]) if cred_row else None
         if not payload:
             raise RunBlocked(f"config_ref {ref!r} does not resolve to a stored secret")
         plaintext = decrypt_secret(str(payload))
@@ -1028,7 +1160,7 @@ class Runner:
         row = self.session.execute(
             text(
                 """
-                SELECT id, name, hostname, port, ssh_user, credential_id,
+                SELECT id, name, hostname, port, ssh_user, credential_id, status,
                        host_key_state, host_key_fingerprint
                   FROM ops_servers
                  WHERE id = :id
@@ -1056,10 +1188,19 @@ class Runner:
     def _load_credential_payload(self, credential_id: int) -> str:
         # `scalar_one_or_none` on a bare `text()` clause infers `None`; the
         # annotation keeps the empty-payload branch honest to the type checker.
-        value: str | None = self.session.execute(
-            text("SELECT payload_encrypted FROM ops_credentials WHERE id = :id"),
+        row = self.session.execute(
+            text(
+                "SELECT payload_encrypted, status, kind FROM ops_credentials "
+                "WHERE id = :id"
+            ),
             {"id": credential_id},
-        ).scalar_one_or_none()
-        if not value:
+        ).mappings().first()
+        if row is None or not row["payload_encrypted"]:
             raise CryptoError(f"credential {credential_id} has no stored payload")
-        return str(value)
+        if row["status"] != "active":
+            raise CryptoError(f"credential {credential_id} is retired")
+        if row["kind"] != "ssh_key":
+            raise CryptoError(
+                f"credential {credential_id} is of kind {row['kind']!r}, not ssh_key"
+            )
+        return str(row["payload_encrypted"])

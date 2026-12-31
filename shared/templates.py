@@ -454,6 +454,90 @@ def _secret_input_names(inputs_schema: Mapping[str, Any]) -> frozenset[str]:
     )
 
 
+
+def _json_type_ok(type_name: str, value: Any) -> bool:
+    if type_name == "string":
+        return isinstance(value, str)
+    if type_name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if type_name == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if type_name == "boolean":
+        return isinstance(value, bool)
+    if type_name == "array":
+        return isinstance(value, (list, tuple))
+    if type_name == "object":
+        return isinstance(value, Mapping)
+    if type_name == "null":
+        return value is None
+    return True  # unknown type name: not ours to invent a refusal for
+
+
+def _check_value_against_schema(name: str, prop: Mapping[str, Any], value: Any) -> list[str]:
+    """Execute the JSON Schema keywords a template inputs schema may use.
+
+    This used to be descriptive only: ``pattern``/``type``/``enum``/bounds in
+    ``inputs.schema.json`` were never run, so ``module_name`` with a newline
+    sailed through the gate that claimed to refuse it. The supported subset
+    covers what shipped templates declare; unknown keywords are ignored
+    rather than guessed at.
+    """
+    errors: list[str] = []
+    type_decl = prop.get("type")
+    types = [type_decl] if isinstance(type_decl, str) else list(type_decl or [])
+    if types and not any(_json_type_ok(str(t), value) for t in types):
+        return [f"input {name!r} must be of type {'/'.join(str(t) for t in types)}"]
+    if "const" in prop and value != prop["const"]:
+        errors.append(f"input {name!r} must be {prop['const']!r}")
+    if isinstance(prop.get("enum"), Sequence) and value not in prop["enum"]:
+        errors.append(f"input {name!r} must be one of {list(prop['enum'])!r}")
+    if isinstance(value, str):
+        pattern = prop.get("pattern")
+        if isinstance(pattern, str):
+            try:
+                if not re.search(pattern, value):
+                    errors.append(f"input {name!r} does not match pattern {pattern!r}")
+            except re.error:
+                errors.append(f"input {name!r} schema pattern is not a valid regex")
+        if isinstance(prop.get("minLength"), int) and len(value) < prop["minLength"]:
+            errors.append(f"input {name!r} is shorter than {prop['minLength']} characters")
+        if isinstance(prop.get("maxLength"), int) and len(value) > prop["maxLength"]:
+            errors.append(f"input {name!r} is longer than {prop['maxLength']} characters")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(prop.get("minimum"), (int, float)) and value < prop["minimum"]:
+            errors.append(f"input {name!r} must be >= {prop['minimum']}")
+        if isinstance(prop.get("maximum"), (int, float)) and value > prop["maximum"]:
+            errors.append(f"input {name!r} must be <= {prop['maximum']}")
+        excl_min = prop.get("exclusiveMinimum")
+        if isinstance(excl_min, (int, float)) and value <= excl_min:
+            errors.append(f"input {name!r} must be > {excl_min}")
+        excl_max = prop.get("exclusiveMaximum")
+        if isinstance(excl_max, (int, float)) and value >= excl_max:
+            errors.append(f"input {name!r} must be < {excl_max}")
+    if isinstance(value, (list, tuple)):
+        if isinstance(prop.get("minItems"), int) and len(value) < prop["minItems"]:
+            errors.append(f"input {name!r} needs at least {prop['minItems']} items")
+        if isinstance(prop.get("maxItems"), int) and len(value) > prop["maxItems"]:
+            errors.append(f"input {name!r} allows at most {prop['maxItems']} items")
+        items = prop.get("items")
+        if isinstance(items, Mapping):
+            for index, item in enumerate(value):
+                errors.extend(_check_value_against_schema(f"{name}[{index}]", items, item))
+    if isinstance(value, Mapping):
+        nested = prop.get("properties")
+        if isinstance(nested, Mapping):
+            for key in sorted(set(value) - set(nested)):
+                if prop.get("additionalProperties") is False:
+                    errors.append(f"input {name}.{key} is not declared in the inputs schema")
+            for key, sub in nested.items():
+                if key in value and isinstance(sub, Mapping):
+                    errors.extend(_check_value_against_schema(f"{name}.{key}", sub, value[key]))
+        for key in prop.get("required") or []:
+            if key not in value:
+                errors.append(f"missing required input {name}.{key!r}")
+    return errors
+
+
 def _check_inputs_against_schema(
     inputs_schema: Mapping[str, Any],
     inputs: Mapping[str, Any],
@@ -494,6 +578,11 @@ def _check_inputs_against_schema(
         )
     for name in sorted(set(secrets or {}) - secret_names):
         errors.append(f"secret {name!r} is not declared x-secret in the inputs schema")
+    for source in (inputs, secrets or {}):
+        for name in sorted(source):
+            prop = props.get(name)
+            if isinstance(prop, Mapping):
+                errors.extend(_check_value_against_schema(name, prop, source[name]))
     return errors
 
 
@@ -723,6 +812,17 @@ def plan_template_apply(
     except ValidationError as exc:
         raise TemplateError(f"template.apply body is not valid: {exc}") from exc
 
+    if params.spec.name != params.template.name or params.spec.version != params.template.version:
+        raise TemplateError(
+            f"template spec {params.spec.name!r} {params.spec.version!r} does not match "
+            f"the pinned reference {params.template.name!r} {params.template.version!r}"
+        )
+    problems = validate_template(params.spec, params.inputs_schema)
+    if problems:
+        raise TemplateError(
+            f"template {params.template.name!r} {params.template.version!r} "
+            f"failed validation: {'; '.join(problems)}"
+        )
     try:
         return build_template_plan(
             params.spec,

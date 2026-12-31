@@ -289,6 +289,17 @@ class CatalogService:
 
         spec = TemplateSpec.model_validate(row.spec_json)
         schema = dict(row.inputs_schema_json or {})
+        if spec.name != template_name or spec.version != version:
+            raise TemplateConflict(
+                f"stored spec {spec.name!r} {spec.version!r} does not match "
+                f"catalog row {template_name!r} {version!r}; refusing to apply"
+            )
+        template_problems = validate_template(spec, schema)
+        if template_problems:
+            raise TemplateConflict(
+                f"{template_name} {version} failed validation: "
+                + "; ".join(template_problems)
+            )
         problems = validate_apply_inputs(schema, inputs)
         if problems:
             raise ValidationError("; ".join(problems))

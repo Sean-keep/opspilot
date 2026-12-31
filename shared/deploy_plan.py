@@ -42,14 +42,17 @@ from shared.actions.builtin import check_release_id
 __all__ = [
     "KIND_DEPLOY",
     "KIND_ROLLBACK",
+    "MODULE_NAME_RE",
     "DeployInputs",
     "DeployPlan",
     "PlanStep",
     "build_deploy_plan",
     "build_restore_plan",
+    "check_module_name",
     "inputs_from_mapping",
     "render_env_file",
     "render_unit_file",
+    "validate_deploy_inputs",
 ]
 
 KIND_DEPLOY = "deploy"
@@ -60,6 +63,68 @@ KIND_ROLLBACK = "rollback"
 ENV_RELATIVE_PATH = "shared/config/app.env"
 
 _ENV_BARE_RE = r"^[A-Za-z0-9_./:@+-]*$"
+
+#: Same pattern the python-app template declares for ``module_name`` in its
+#: inputs schema. One definition, checked at the API schema, here at plan
+#: build, and again in the template inputs gate — a dotted module path has no
+#: business containing whitespace, and whitespace is exactly how a value
+#: spliced into ``ExecStart=`` becomes a second unit directive.
+MODULE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]{0,63}(\.[a-z_][a-z0-9_]{0,63}){0,3}$")
+_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_SERVICE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9@_.:-]{0,127}$")
+_UNIT_PATH_RE = re.compile(r"^/etc/systemd/system/[a-z0-9][a-z0-9@_.-]{0,127}\.service$")
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_WHITESPACE_RE = re.compile(r"\s")
+
+
+def check_module_name(value: str) -> str:
+    """A dotted Python module path, or a refusal. Empty means "no module"."""
+    if value and not MODULE_NAME_RE.fullmatch(value):
+        raise ValueError(f"module_name {value!r} must be a dotted module path")
+    return value
+
+
+def _no_whitespace(field: str, value: str) -> None:
+    if value and _WHITESPACE_RE.search(value):
+        raise ValueError(f"{field} must not contain whitespace or newlines")
+
+
+def validate_deploy_inputs(inputs: DeployInputs) -> None:
+    """Refuse any field that could break out of the file it is spliced into.
+
+    ``render_unit_file`` and ``render_env_file`` interpolate these values into
+    line-oriented config formats. A newline in any of them is not a value, it
+    is a second directive (``User=root`` under ``ExecStart=``), so the shape
+    of every spliced field is pinned here — the one place both the API (at
+    submit) and the worker (at execution) already pass through.
+    """
+    check_module_name(inputs.module_name)
+    if inputs.run_user and not _USERNAME_RE.fullmatch(inputs.run_user):
+        raise ValueError(f"run_user {inputs.run_user!r} must be a plain username")
+    if inputs.service_name and not _SERVICE_NAME_RE.fullmatch(inputs.service_name):
+        raise ValueError(f"service_name {inputs.service_name!r} must be a plain unit name")
+    if inputs.unit_path and not _UNIT_PATH_RE.fullmatch(inputs.unit_path):
+        raise ValueError(
+            f"unit_path {inputs.unit_path!r} must be /etc/systemd/system/<name>.service"
+        )
+    if inputs.python_version and not _VERSION_RE.fullmatch(inputs.python_version):
+        raise ValueError(f"python_version {inputs.python_version!r} must be a plain version")
+    if inputs.app_root:
+        _no_whitespace("app_root", inputs.app_root)
+        if not inputs.app_root.startswith("/") or ".." in inputs.app_root.split("/"):
+            raise ValueError(f"app_root {inputs.app_root!r} must be an absolute path")
+    for name in (
+        "release_id",
+        "release_version",
+        "previous_release_id",
+        "artifact_url",
+        "artifact_checksum",
+        "requirements",
+        "health_url",
+    ):
+        _no_whitespace(name, str(getattr(inputs, name)))
+    if not 1 <= int(inputs.app_port) <= 65535:
+        raise ValueError(f"app_port {inputs.app_port!r} is out of range")
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +224,7 @@ def render_env_file(inputs: DeployInputs) -> str:
     ``EnvironmentFile`` is last-wins, so a duplicate would quietly deploy
     ``APP_PORT=9999`` while the health check still probed 8888.
     """
+    validate_deploy_inputs(inputs)
     reserved: dict[str, str] = {
         "APP_ROOT": inputs.app_root,
         "APP_RELEASE": inputs.release_id,
@@ -201,6 +267,7 @@ def render_unit_file(inputs: DeployInputs) -> str:
     before the link flips, and what makes a rollback a link flip rather than a
     reinstall.
     """
+    validate_deploy_inputs(inputs)
     if not inputs.service_name:
         raise ValueError("service_name is required to render a unit")
     if not inputs.run_user:
@@ -238,6 +305,7 @@ def build_deploy_plan(inputs: DeployInputs) -> DeployPlan:
     link flip with nothing to fall back to, is a bad plan to discover while
     executing it.
     """
+    validate_deploy_inputs(inputs)
     if inputs.kind not in {KIND_DEPLOY, KIND_ROLLBACK}:
         raise ValueError(f"unknown deployment kind {inputs.kind!r}")
     if not inputs.release_id:
@@ -451,6 +519,8 @@ def inputs_from_mapping(
     kwargs: dict[str, Any] = {k: v for k, v in data.items() if k in _DEPLOY_FIELDS}
     kwargs["secrets"] = dict(secrets or {})
     try:
-        return DeployInputs(**kwargs)
+        inputs = DeployInputs(**kwargs)
     except TypeError as exc:
         raise ValueError(f"bad deployment parameters: {exc}") from exc
+    validate_deploy_inputs(inputs)
+    return inputs
