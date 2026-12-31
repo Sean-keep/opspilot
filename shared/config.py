@@ -148,6 +148,34 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def _check_production_secrets(self) -> Settings:
+        """Fail fast in production instead of at first login / first use.
+
+        ``env`` defaults to ``dev`` so a forgotten ``OPSPILOT_ENV=production``
+        is the operator's explicit choice; but once production is declared,
+        an empty/short signing key, an empty database password, or a missing
+        master key must stop the process at startup with a named cause —
+        not surface later as a login failure or an undecryptable credential.
+        """
+        if self.env != "production":
+            return self
+        problems: list[str] = []
+        if len(self.secret_key.get_secret_value()) < 32:
+            problems.append(
+                "OPSPILOT_SECRET_KEY must be set to at least 32 characters in production"
+            )
+        if not self.db_password.get_secret_value():
+            problems.append("OPSPILOT_DB_PASSWORD must be set in production")
+        if self.master_key_file is None and not self.master_key.get_secret_value():
+            problems.append(
+                "OPSPILOT_MASTER_KEY_FILE (preferred) or OPSPILOT_MASTER_KEY "
+                "must be set in production"
+            )
+        if problems:
+            raise ValueError("production configuration incomplete: " + "; ".join(problems))
+        return self
+
     # ------------------------------------------------------------------
     @property
     def database_url(self) -> str:

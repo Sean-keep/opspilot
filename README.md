@@ -318,7 +318,36 @@ mock 出绿色。`SKIP LOCKED`、utf8mb4 排序规则、`DATETIME(3)`、唯一�
 
 ---
 
-## Ubuntu systemd 部署
+## Ubuntu 一键部署（裸机）
+
+Ubuntu 24.04 上一条命令完成：装 MySQL 8（本地模式）、建 venv、构建前端、
+生成密钥、迁移、bootstrap、装 systemd 单元、配 nginx、健康检查。
+
+```bash
+git clone https://github.com/Sean-keep/opspilot.git
+cd opspilot
+sudo ./scripts/deploy-ubuntu.sh
+```
+
+- 默认装到 `/opt/opspilot`，配置 `/etc/opspilot/opspilot.env`（600），
+  主密钥 `/etc/opspilot/master.key`（600，单独备份，丢了存量凭据解不开）。
+- API 只绑 `127.0.0.1:8080`，nginx 前端默认 `127.0.0.1:8088`，不裸露公网；
+  前面挂自己的 TLS 反代，或显式 `BIND_ADDR=0.0.0.0` 才对外。
+- 首次部署生成随机 admin 密码并只打印一次；重跑即升级：先 mysqldump 备份
+  （库里已有表时）、不覆盖已有 env 值（只补缺失键、只填空密钥）、不清数据。
+- **外部 MySQL**：`OPSPILOT_DB_HOST=<非回环地址> OPSPILOT_DB_USER=... \
+  OPSPILOT_DB_PASSWORD=... OPSPILOT_DB_NAME=... sudo -E ./scripts/deploy-ubuntu.sh`
+  ——不装不启本地 MySQL，已配好的连接不改写；连不上直接报错并说明查什么。
+- **无 systemd**（容器式环境）：自动降级为直接拉起 API/worker 进程，
+  pidfile 与日志在 `/opt/opspilot/data/`；本地 MySQL 用 `mysqld_safe` 拉起。
+- 生产 fail-fast：`OPSPILOT_ENV=production` 时 secret_key（≥32 字符）、
+  DB 密码、主密钥任一缺失，脚本与应用启动都会直接报错，不带病运行。
+- 可调参数见脚本头注释（`INSTALL_DIR` / `HTTP_PORT` / `API_PORT` /
+  `ENV_FILE` / `WEB_ROOT` 等）。
+
+下面是等价的手工步骤，适合要逐步控制的场合。
+
+## Ubuntu systemd 部署（手工）
 
 目标机：Ubuntu 22.04 / 24.04 或 Debian 12，已装 MySQL 8.0+、Python 3.12、Node 仅前端构建时需要。
 
