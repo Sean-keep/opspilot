@@ -43,6 +43,7 @@ from shared.executor.port import (
 )
 from shared.executor.ssh import SshExecPort
 from shared.logsetup import get_logger
+from shared.ops_discovery import collect_ops_tasks
 from shared.redaction import redact, redact_params, redact_text
 from shared.task_protocol import (
     IDEMPOTENCY_SAFE,
@@ -76,7 +77,7 @@ log = get_logger(__name__)
 #: ``backend.app.orchestrator.service.TASK_KINDS`` — a kind one side accepts and
 #: the other ignores is a task that sits in the queue forever.
 SUPPORTED_KINDS = frozenset(
-    {"server.check", "app.deploy", "app.rollback", "template.apply"}
+    {"server.check", "app.deploy", "app.rollback", "template.apply", "ops.discover"}
 )
 
 
@@ -259,6 +260,7 @@ class Runner:
             "app.deploy": self._run_deploy,
             "app.rollback": self._run_deploy,
             "template.apply": self._run_template_apply,
+            "ops.discover": self._run_ops_discover,
         }[claimed.kind]
 
         try:
@@ -404,6 +406,155 @@ class Runner:
             step_id=step.id,
         )
         return self._succeed(run, step)
+
+    # ------------------------------------------------------------------
+    # Ops discovery (运维管理, read-only)
+    # ------------------------------------------------------------------
+    def _run_ops_discover(self, claimed: ClaimedRun, run: TaskRun) -> RunOutcome:
+        """Collect systemd/Supervisor/cron/Python tasks into a snapshot.
+
+        Same shape as ``server.check``: one ``SAFE`` step, fixed read-only
+        argv, append-only snapshot row. Two deliberate differences: a
+        failed round also writes a snapshot (``status='failed'``) so the
+        UI can warn that the list it shows is stale, and nothing here
+        touches ``last_check_*`` — that column belongs to server.check.
+
+        Per-source degradation (no Supervisor, no systemd, ...) is not a
+        run failure: the snapshot lands as ``partial`` with the reasons in
+        its payload, because three good sources beat none.
+        """
+        server = self._load_server(run.server_id)
+        if server is None:
+            return self._fail(run, f"server {run.server_id} no longer exists")
+
+        try:
+            self._require_active_server(server)
+            self._require_verified_host(run, server)
+        except RunBlocked as exc:
+            detail = redact_text(str(exc))
+            self._store_ops_snapshot(
+                run, status="failed", payload=None, error_detail=detail
+            )
+            return self._fail(run, detail)
+
+        step = self._start_step(
+            run,
+            step_key="collect_ops_tasks",
+            action="ops.discover",
+            idempotency_class=IDEMPOTENCY_SAFE,
+            params={"server_id": run.server_id},
+        )
+
+        if self._cancel_requested(run.id):
+            return self._cancel_during_step(run, step, signal_sent=False, remote_exit=None)
+
+        started = time.monotonic()
+        try:
+            with self._session_to(server) as (ctx, port):
+                result = collect_ops_tasks(port, ctx)
+        except (RunBlocked, TransportError) as exc:
+            duration = int((time.monotonic() - started) * 1000)
+            step.duration_ms = duration
+            detail = redact_text(str(exc))
+            self._store_ops_snapshot(
+                run, status="failed", payload=None, error_detail=detail
+            )
+            # Not _fail_step: that mirrors onto last_check_*, which belongs
+            # to server.check and must not flap because discovery failed.
+            step.status = "FAILED"
+            step.finished_at = utcnow()
+            step.result_json = {**(step.result_json or {}), "error": detail}
+            self.session.commit()
+            return self._fail(run, detail)
+
+        duration = int((time.monotonic() - started) * 1000)
+
+        if self._cancel_requested(run.id):
+            # Collection is read-only and already landed; keep the snapshot
+            # (it is true data) but let the cancel win the run status.
+            step.duration_ms = duration
+            self._record_cancel_evidence(
+                step, requested_at=run.finished_at, signal_sent=False, remote_exit=0
+            )
+            step.status = "SUCCESS"
+            step.finished_at = utcnow()
+            step.result_json = {"collected": True, "items": len(result.items)}
+            self.session.commit()
+            self._store_ops_snapshot(
+                run,
+                status=result.status,
+                payload=result.payload(),
+                collected_at=result.collected_at,
+            )
+            self.log(run.id, "cancel arrived after collection finished; snapshot stored")
+            return self._cancel_during_step(run, step, signal_sent=False, remote_exit=0)
+
+        self._advance(run, RUN_VERIFYING)
+        self._store_ops_snapshot(
+            run,
+            status=result.status,
+            payload=result.payload(),
+            collected_at=result.collected_at,
+        )
+        counts: dict[str, int] = {}
+        for item in result.items:
+            counts[item.source] = counts.get(item.source, 0) + 1
+        step.status = "SUCCESS"
+        step.finished_at = utcnow()
+        step.duration_ms = duration
+        step.exit_code = 0
+        # Counts only: item detail carries full command lines, and step
+        # results are readable by anyone with task.read.
+        step.result_json = {
+            "status": result.status,
+            "items": len(result.items),
+            "counts": counts,
+            "source_errors": sorted(result.errors),
+        }
+        self.session.commit()
+        self.log(
+            run.id,
+            f"discovered {len(result.items)} ops tasks "
+            f"({', '.join(f'{k}={v}' for k, v in sorted(counts.items()))})"
+            + (f"; degraded: {', '.join(sorted(result.errors))}" if result.errors else ""),
+            step_id=step.id,
+        )
+        return self._succeed(run, step)
+
+    def _store_ops_snapshot(
+        self,
+        run: TaskRun,
+        *,
+        status: str,
+        payload: dict[str, Any] | None,
+        error_detail: str = "",
+        collected_at: dt.datetime | None = None,
+    ) -> None:
+        # Snapshot table is API-owned; writing it here is a plain insert,
+        # same pattern as ops_server_facts.
+        now = utcnow()
+        self.session.execute(
+            text(
+                """
+                INSERT INTO ops_task_snapshots
+                    (server_id, task_id, collected_at, status, payload_json,
+                     error_detail, created_at, updated_at)
+                VALUES
+                    (:server_id, :task_id, :collected_at, :status, :payload,
+                     :error_detail, :now, :now)
+                """
+            ),
+            {
+                "server_id": run.server_id,
+                "task_id": run.task_id,
+                "collected_at": (collected_at or now).replace(tzinfo=None),
+                "status": status,
+                "payload": json.dumps(payload, ensure_ascii=False) if payload else None,
+                "error_detail": error_detail[:4000],
+                "now": now.replace(tzinfo=None),
+            },
+        )
+        self.session.commit()
 
     # ------------------------------------------------------------------
     # Deployment

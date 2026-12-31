@@ -29,4 +29,5 @@ def test_the_kinds_cover_the_work_the_product_can_do() -> None:
         "app.deploy",
         "app.rollback",
         "template.apply",
+        "ops.discover",
     } == TASK_KINDS
