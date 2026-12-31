@@ -408,8 +408,11 @@ class TestSchedulerTick:
             *,
             worker_id: str,
             port_factory: Any = None,
+            **kwargs: Any,
         ) -> None:
-            original(self, session, cfg, worker_id=worker_id, port_factory=FakePort)
+            original(
+                self, session, cfg, worker_id=worker_id, port_factory=FakePort, **kwargs
+            )
 
         monkeypatch.setattr(Runner, "__init__", patched_init)
 

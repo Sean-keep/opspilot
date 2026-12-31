@@ -599,7 +599,9 @@ class TestSecretsNeverLeaveTheHostBoundary:
         assert outcome.status == "FAILED"
         # Nothing was attempted: the secret could not be resolved.
         assert port.calls == []
-        assert _deployment(db, dep)["status"] == "PENDING"
+        # The record settles FAILED with the run: leaving it PENDING
+        # would block the environment forever (review batch 2, P1-6).
+        assert _deployment(db, dep)["status"] == "FAILED"
 
 
 class TestSwitchIdempotence:
@@ -699,7 +701,9 @@ class TestDeploymentRecordLifecycle:
 
         outcome = _execute(db, settings, port)
         assert outcome.cancelled or outcome.status == "CANCELLED"
-        assert _deployment(db, dep)["status"] in {"CANCELLED", "PENDING"}
+        # Deterministic since review batch 2: cancel-before-work settles
+        # the record instead of leaving it PENDING.
+        assert _deployment(db, dep)["status"] == "CANCELLED"
 
 
 # --------------------------------------------------------------------------

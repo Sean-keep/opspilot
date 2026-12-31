@@ -31,6 +31,7 @@ from shared.task_protocol.states import (
     IDEMPOTENCY_CONDITIONAL,
     IDEMPOTENCY_DESTRUCTIVE,
     IDEMPOTENCY_SAFE,
+    RUN_ACTIVE,
     RUN_PRECHECK,
     RUN_SUCCESS,
     RUN_UNKNOWN,
@@ -241,6 +242,9 @@ def renew_leases(
         .where(
             TaskRun.id.in_(list(run_ids)),
             TaskRun.lease_owner == owner,
+            # Fencing: a terminal run must never be resurrected by a stale
+            # heartbeat, even if its lease_owner was never cleared.
+            TaskRun.status.in_(sorted(RUN_ACTIVE)),
         )
         .values(
             heartbeat_at=now,
@@ -271,14 +275,28 @@ def release_run(
         return False
     ensure_run_transition(run.status, status)
     now = utcnow()
-    run.status = status
-    run.lease_owner = ""
-    run.lease_expires_at = None
-    run.finished_at = now
+    values: dict[str, Any] = {
+        "status": status,
+        "lease_owner": "",
+        "lease_expires_at": None,
+        "finished_at": now,
+    }
     if detail:
-        run.error_detail = detail[:8000]
+        values["error_detail"] = detail[:8000]
+    # Fencing: the owner/status check and the write are one UPDATE, so a
+    # run taken away between the read above and this write is not
+    # overwritten by the worker that used to hold it.
+    result = session.execute(
+        update(TaskRun)
+        .where(
+            TaskRun.id == run_id,
+            TaskRun.lease_owner == owner,
+            TaskRun.status == run.status,
+        )
+        .values(**values)
+    )
     session.commit()
-    return True
+    return int(cast("CursorResult[Any]", result).rowcount or 0) == 1
 
 
 def find_expired_runs(
@@ -334,8 +352,26 @@ def apply_recovery(
     if decision not in DECISIONS:
         raise ValueError(f"unknown recovery decision: {decision}")
 
-    run = session.get(TaskRun, run_id)
+    # Fencing: re-read under a row lock and re-check the facts the decision
+    # was based on. The probe takes seconds (an SSH round trip); in that
+    # window the owner may have heartbeated the lease back to life, or the
+    # run may have reached a terminal state on its own. Either way the
+    # decision is stale and must not overwrite the live row. Returning
+    # ``None`` is the "nothing to recover" signal, same as a vanished run.
+    run = session.execute(
+        select(TaskRun)
+        .where(TaskRun.id == run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if run is None:
+        session.rollback()
+        return None
+    if run.status not in RUN_ACTIVE:
+        session.rollback()
+        return None
+    if run.lease_expires_at is None or run.lease_expires_at >= utcnow():
+        session.rollback()
         return None
 
     scrubbed = redact(dict(evidence or {}))
