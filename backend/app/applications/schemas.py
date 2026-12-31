@@ -38,7 +38,7 @@ _CRED_REF_RE = re.compile(r"^cred:[1-9][0-9]{0,17}$")
 
 def _app_name(value: str) -> str:
     cleaned = value.strip().lower()
-    if not _APP_NAME_RE.match(cleaned):
+    if not _APP_NAME_RE.fullmatch(cleaned):
         raise ValueError(
             "name must be lowercase letters, digits and dashes, starting with a letter"
         )
@@ -75,7 +75,7 @@ class ApplicationCreate(BaseModel):
             return ""
         if cleaned == "root":
             raise ValueError("the service must not run as root")
-        if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", cleaned):
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", cleaned):
             raise ValueError("run_user must be a valid non-root username")
         return cleaned
 
@@ -123,7 +123,7 @@ class AppEnvironmentCreate(BaseModel):
     @classmethod
     def _ref_is_a_reference(cls, v: str) -> str:
         cleaned = v.strip()
-        if cleaned and not _CRED_REF_RE.match(cleaned):
+        if cleaned and not _CRED_REF_RE.fullmatch(cleaned):
             raise ValueError("config_ref must look like 'cred:<id>', or be empty")
         return cleaned
 

@@ -25,6 +25,7 @@ forged, stale, or from another server — resolves to nothing.
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,8 +34,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.audit.service import RESULT_SUCCESS, write_audit
-from backend.app.core.errors import NotFound
+from backend.app.core.errors import Conflict, NotFound
 from backend.app.core.settings import get_settings
+from backend.app.db.base import utcnow
 from backend.app.inventory.models import Server
 from backend.app.opsmgmt.models import (
     OPS_SOURCES,
@@ -181,6 +183,11 @@ class OpsMgmtService:
 
         payload = dict(snapshot.payload_json or {}) if snapshot else {}
         payload_items = payload.get("items") or []
+        stale = bool(
+            snapshot
+            and (utcnow() - _aware(snapshot.collected_at)).total_seconds()
+            > get_settings().ops_snapshot_max_age_seconds
+        )
         items, counts = merge_items(
             [dict(i) for i in payload_items if isinstance(i, dict)],
             self._names_for(server_id),
@@ -202,6 +209,8 @@ class OpsMgmtService:
             last_attempt_error=attempt.error_detail if attempt else "",
             counts=counts,
             items=items,
+            snapshot_id=snapshot.id if snapshot else None,
+            snapshot_stale=stale,
         )
 
     # ------------------------------------------------------------------
@@ -283,17 +292,37 @@ class OpsMgmtService:
         snapshot = self._latest_snapshot(server_id, include_failed=False)
         if snapshot is None:
             return None
+        age = (utcnow() - _aware(snapshot.collected_at)).total_seconds()
+        max_age = get_settings().ops_snapshot_max_age_seconds
+        if age > max_age:
+            raise Conflict(
+                f"采集结果已过期 ({int(age // 3600)} 小时前, 上限 "
+                f"{max_age // 3600} 小时), 请先刷新采集再操作"
+            )
         payload = dict(snapshot.payload_json or {})
-        return _resolve_in_items(
+        resolved = _resolve_in_items(
             server_id,
             list(payload.get("items") or []),
             self._names_for(server_id),
             ops_task_id,
         )
+        if resolved is None:
+            return None
+        return ResolvedOpsTask(
+            server_id=resolved.server_id, source=resolved.source,
+            raw_name=resolved.raw_name, name=resolved.name,
+            detail=resolved.detail, snapshot_id=snapshot.id,
+            snapshot_collected_at=snapshot.collected_at,
+        )
 
     def result_for_task(self, task_id: int) -> OpsActionResult | None:
+        # Latest row wins: a retry upserts, but never serve a stale
+        # pre-retry outcome if rows ever accumulate.
         return self.session.scalar(
-            select(OpsActionResult).where(OpsActionResult.task_id == task_id)
+            select(OpsActionResult)
+            .where(OpsActionResult.task_id == task_id)
+            .order_by(OpsActionResult.id.desc())
+            .limit(1)
         )
 
     def _default_name_for(self, server_id: int, source: str, raw_name: str) -> str:
@@ -309,6 +338,10 @@ class OpsMgmtService:
         return raw_name
 
 
+def _aware(value: dt.datetime) -> dt.datetime:
+    return value if value.tzinfo else value.replace(tzinfo=dt.UTC)
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedOpsTask:
     """A discovered task resolved server-side from its opaque id."""
@@ -318,6 +351,8 @@ class ResolvedOpsTask:
     raw_name: str
     name: str
     detail: dict[str, Any]
+    snapshot_id: int | None = None
+    snapshot_collected_at: dt.datetime | None = None
 
 
 def _resolve_in_items(

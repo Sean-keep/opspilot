@@ -49,6 +49,7 @@ from shared.actions.base import (
 )
 from shared.actions.params import (
     NonEmpty,
+    OptionalPythonPackage,
     OptionalReadPath,
     OptionalUserName,
     OptionalVersion,
@@ -56,6 +57,7 @@ from shared.actions.params import (
     ReadPath,
     RemotePath,
     ServiceName,
+    ShellPath,
     UserName,
     Version,
     positive_int,
@@ -71,6 +73,7 @@ __all__ = [
     "ALLOWED_SUDO_RULES",
     "ISOLATED_STATE_MARKERS",
     "check_artifact_url",
+    "check_resolved_addresses",
     "check_service_allowed",
     "check_url",
     "classify_verify_output",
@@ -220,7 +223,7 @@ _RESERVED_RELEASE_IDS = frozenset({"latest", "current", "shared", "releases", "o
 
 
 def check_release_id(value: str) -> str:
-    if not _RELEASE_ID_RE.match(value):
+    if not _RELEASE_ID_RE.fullmatch(value):
         raise ValueError(f"invalid release_id {value!r}")
     if value.lower() in _RESERVED_RELEASE_IDS:
         raise ValueError(
@@ -277,9 +280,10 @@ def check_url(
     mirror the operator named). ``purpose="health"`` is a health probe: a
     non-global IP literal must fall inside *allowed_cidrs* (default: the
     configured healthcheck CIDRs, loopback only). Metadata / link-local
-    ranges are refused for every purpose. Hostnames are not resolved here —
-    the fetch runs on the managed host — so DNS rebinding to a private
-    address remains a residual risk the allowlist narrows but cannot close.
+    ranges are refused for every purpose. Hostname resolution is judged
+    separately at fetch time on the managed host
+    (:func:`check_resolved_addresses` + curl ``--resolve`` pinning), so a
+    name rebinding to a private/metadata address is refused there.
     """
     parsed = urlparse(url)
     if parsed.scheme not in _HTTP_SCHEMES:
@@ -365,6 +369,101 @@ def check_artifact_url(url: str, *, label: str = "artifact_url") -> str:
             "fetch artifacts in production without a host allowlist"
         )
     return check_url(url, label=label, purpose="artifact", allowed_hosts=hosts or None)
+
+
+def check_resolved_addresses(
+    url: str,
+    addresses: Sequence[str],
+    *,
+    purpose: str,
+    allowed_hosts: frozenset[str] | None = None,
+    allowed_cidrs: tuple[str, ...] | None = None,
+) -> str:
+    """Validate every address *url*'s host resolved to; return the pin IP.
+
+    DNS rebinding: the allowlist judged the hostname, curl resolved it —
+    an allowlisted name answering 169.254.169.254 reached metadata. The
+    caller resolves on the managed host, every answer must pass the same
+    policy an IP literal would, and curl is pinned to the returned
+    address with ``--resolve`` so it cannot re-resolve to something else.
+    Mixed public+private answers are refused outright (rebinding shape).
+    An *exact* allowlisted artifact host may resolve private (internal
+    mirror by name); a wildcard allowlist may not.
+    """
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not addresses:
+        raise ValueError(f"host {host!r} did not resolve; refusing to fetch")
+    exact_allowlisted = bool(allowed_hosts) and host in {
+        h.strip().lower().rstrip(".") for h in (allowed_hosts or frozenset())
+    }
+    cidrs = allowed_cidrs
+    if purpose == "health" and cidrs is None:
+        cidrs = get_settings().healthcheck_cidrs()
+    for raw in addresses:
+        try:
+            addr = ipaddress.ip_address(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"host {host!r} resolved to invalid address {raw!r}") from exc
+        if (
+            any(addr in net for net in _BLOCKED_HOST_RANGES)
+            or addr.is_link_local or addr.is_multicast or addr.is_unspecified
+        ):
+            raise ValueError(f"host {host!r} resolves to blocked address {addr}")
+        if addr.is_global:
+            continue
+        if purpose == "artifact" and exact_allowlisted:
+            continue
+        if purpose == "health" and cidrs and any(
+            addr in ipaddress.ip_network(c, strict=False)
+            for c in cidrs if _valid_cidr(c)
+        ):
+            continue
+        raise ValueError(
+            f"host {host!r} resolves to non-public address {addr}; refusing "
+            "(DNS rebinding guard)"
+        )
+    return addresses[0].strip()
+
+
+def _valid_cidr(value: str) -> bool:
+    try:
+        ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
+def _curl_resolve_args(
+    bases: Any, ctx: ExecContext, url: str, *, purpose: str
+) -> list[str]:
+    """Resolve *url*'s host on the managed host, validate, pin for curl.
+
+    IP literals need no pin (check_url already judged them). Hostnames:
+    ``getent ahosts`` on the host that will fetch — resolving here would
+    judge a different DNS view than curl's. Failure to resolve refuses
+    the fetch rather than falling back to curl's own resolution.
+    """
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if _parse_ip_loose(host) is not None:
+        return []
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    result = bases._exec(ctx, ["getent", "ahosts", host])
+    addresses: list[str] = []
+    if result.ok:
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if parts and parts[0] not in addresses:
+                addresses.append(parts[0])
+    if purpose == "artifact":
+        pin = check_resolved_addresses(
+            url, addresses, purpose=purpose,
+            allowed_hosts=get_settings().artifact_hosts() or None,
+        )
+    else:
+        pin = check_resolved_addresses(url, addresses, purpose=purpose)
+    return ["--resolve", f"{host}:{port}:{pin}"]
 
 
 #: Cap on tar members screened before unpacking; a release bigger than this
@@ -610,7 +709,7 @@ class SystemCheckDisk(_Bases):
 
 class EnsureUserParams(ParamsModel):
     username: UserName
-    shell: str = "/usr/sbin/nologin"
+    shell: ShellPath = "/usr/sbin/nologin"
     create_home: bool = False
 
 
@@ -624,9 +723,6 @@ class EnsureUserParams(ParamsModel):
 class SystemEnsureUser(_Bases):
     def run(self, ctx: ExecContext, params: Mapping[str, Any]) -> ActionResult:
         p = self.build_params(params)
-        if not p.shell.startswith("/"):
-            raise ValueError("shell must be an absolute path")
-
         probe = self._exec(ctx, ["id", "-u", "--", p.username])
         if probe.ok:
             return ActionResult.skipped(f"user {p.username} already exists")
@@ -695,7 +791,7 @@ class PackageInstall(_Bases):
 class PythonRuntimeParams(ParamsModel):
     version: Version
     # Empty means "derive python<version>-venv"; the action does that below.
-    package: str = ""
+    package: OptionalPythonPackage = ""
 
 
 @register(
@@ -903,10 +999,17 @@ class AppFetchRelease(_Bases):
         current = p.source
         redirects = 0
         while True:
+            try:
+                resolve_args = _curl_resolve_args(
+                    self, ctx, current, purpose="artifact"
+                )
+            except ValueError as exc:
+                return ActionResult.failure(f"refusing fetch of {current}: {exc}")
             fetch = self._exec(
                 ctx,
                 [
                     "curl",
+                    *resolve_args,
                     "-fsS",
                     "--proto",
                     "=http,https",
@@ -1423,10 +1526,15 @@ class HttpCheckParams(ParamsModel):
 class HttpCheck(_Bases):
     def run(self, ctx: ExecContext, params: Mapping[str, Any]) -> ActionResult:
         p = self.build_params(params)
+        try:
+            resolve_args = _curl_resolve_args(self, ctx, p.url, purpose="health")
+        except ValueError as exc:
+            return ActionResult.failure(f"refusing health check: {exc}")
         result = self._exec(
             ctx,
             [
                 "curl",
+                *resolve_args,
                 "-sS",
                 "--proto",
                 "=http,https",
@@ -1597,9 +1705,9 @@ class TelegramParams(ParamsModel):
 
     @model_validator(mode="after")
     def _check(self) -> TelegramParams:
-        if not _TELEGRAM_TOKEN_RE.match(self.bot_token):
+        if not _TELEGRAM_TOKEN_RE.fullmatch(self.bot_token):
             raise ValueError("bot_token does not look like a Telegram bot token")
-        if not _TELEGRAM_CHAT_RE.match(self.chat_id):
+        if not _TELEGRAM_CHAT_RE.fullmatch(self.chat_id):
             raise ValueError(f"invalid chat_id {self.chat_id!r}")
         return self
 

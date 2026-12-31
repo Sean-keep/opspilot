@@ -482,6 +482,9 @@ export interface OpsTaskListOut {
     by_status: Record<string, number>
   }
   items: OpsTaskOut[]
+  snapshot_id: number | null
+  /** Snapshot too old for operate/logs; refresh collection first. */
+  snapshot_stale: boolean
 }
 
 export interface OpsRenameBody {

@@ -111,6 +111,12 @@ class RecordingPort:
     ) -> ExecResult:
         tokens = tuple(argv)
         self.calls.append((tokens, stdin))
+        if tokens[0] == "getent" and "getent" not in self.responses:
+            # DNS pinning resolves on-host; answer a public address
+            # (loopback for internal health names).
+            host = tokens[-1]
+            ip = "127.0.0.1" if "internal" in host else "93.184.216.34"
+            return ExecResult(0, f"{ip} STREAM {host}\n", "", tokens)
         canned = self.responses.get(tokens[0], self.default)
         return ExecResult(
             exit_code=canned.exit_code,

@@ -1031,3 +1031,12 @@ else
   log "  manage      : pidfiles/logs in ${INSTALL_DIR}/data/ (no systemd on this host)"
 fi
 log "  upgrade     : re-run this script (backs up DB first, keeps env/data)"
+# Production artifact fetching fails closed without an allowlist; an
+# upgrade that never set one silently loses deployments until this is
+# filled in. Say so in the summary, with the exact env name and shape.
+ARTIFACT_HOSTS="$(env_get OPSPILOT_ARTIFACT_ALLOWED_HOSTS "$ENV_FILE")"
+if [[ -z "$ARTIFACT_HOSTS" ]]; then
+  warn "OPSPILOT_ARTIFACT_ALLOWED_HOSTS is empty in ${ENV_FILE}: production artifact fetching (deployments) will be REFUSED until you set it, e.g. OPSPILOT_ARTIFACT_ALLOWED_HOSTS=artifacts.example.com,*.cdn.example.com — then restart opspilot-api and opspilot-worker."
+else
+  log "  artifacts   : OPSPILOT_ARTIFACT_ALLOWED_HOSTS=${ARTIFACT_HOSTS}"
+fi

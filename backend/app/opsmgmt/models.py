@@ -28,7 +28,7 @@ import datetime as dt
 from typing import Any
 
 from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, Text, UniqueConstraint
-from sqlalchemy.dialects.mysql import JSON
+from sqlalchemy.dialects.mysql import JSON, MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.db.base import (
@@ -124,13 +124,15 @@ class OpsActionResult(Base, TimestampMixin):
     server_id: Mapped[int] = mapped_column(
         BigIntPk, ForeignKey("ops_servers.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    # The orchestrator task that ran the job. Unique: one job, one result.
+    # The orchestrator task that ran the job. NOT unique: a retried job
+    # re-executes and upserts its result (worker deletes the prior row);
+    # a unique key made retry collide after the action already ran —
+    # action done, audit unwritten, task falsely failed.
     # SET NULL so the record outlives task cleanup.
     task_id: Mapped[int | None] = mapped_column(
         BigIntPk,
         ForeignKey("ops_tasks.id", ondelete="SET NULL"),
         nullable=True,
-        unique=True,
         index=True,
     )
     # action | logs — decides which permission may read this row.
@@ -146,7 +148,11 @@ class OpsActionResult(Base, TimestampMixin):
     detail: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # Log text for kind=logs, byte-capped by shared.ops_actions. Never
     # copied into task steps/logs (task.read would leak it to viewer).
-    output: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # MEDIUMTEXT: log cap is 256KB (shared.ops_actions), TEXT is 64KB —
+    # a full log page used to fail the whole job on insert.
+    output: Mapped[str] = mapped_column(
+        MEDIUMTEXT().with_variant(Text, "sqlite"), nullable=False, default=""
+    )
     truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     lines_returned: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     actor_name: Mapped[str] = mapped_column(String(64), nullable=False, default="")

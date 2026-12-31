@@ -40,6 +40,10 @@ class QueuePort:
     def run(self, ctx, argv: Sequence[str], *, stdin=None) -> ExecResult:  # type: ignore[no-untyped-def]
         tokens = tuple(argv)
         self.calls.append(tokens)
+        if tokens[0] == "getent" and "getent" not in self.responses:
+            host = tokens[-1]
+            ip = "127.0.0.1" if "internal" in host else "93.184.216.34"
+            return ExecResult(0, f"{ip} STREAM {host}\n", "", tokens)
         queue = self.responses.get(tokens[0])
         canned = queue.pop(0) if queue else self.default
         return ExecResult(canned.exit_code, canned.stdout, canned.stderr, tokens)

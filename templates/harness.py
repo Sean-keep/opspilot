@@ -83,6 +83,10 @@ class RecordingPort:
             payload = stdin.encode("utf-8")
         self.calls.append((tokens, payload))
         head = tokens[0] if tokens else ""
+        if head == "getent" and "getent" not in self.answers:
+            host = tokens[-1]
+            ip = "127.0.0.1" if "internal" in host else "93.184.216.34"
+            return ExecResult(exit_code=0, stdout=f"{ip} STREAM {host}\n", stderr="", argv=tokens)
         return self.answers.get(head, ExecResult(exit_code=0, stdout="", stderr="", argv=tokens))
 
     # -- assertion helpers -------------------------------------------------

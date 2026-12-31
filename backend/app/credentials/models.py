@@ -17,7 +17,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.dialects.mysql import JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -80,6 +80,16 @@ class Credential(Base, TimestampMixin):
     meta_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
     used_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+    # Ownership binding for config_ref bundles: who may borrow this bundle
+    # through an environment / template apply. NULL = legacy row created
+    # before ownership existed; only a privileged holder (credential.delete,
+    # admin by default) may use or claim it. ``config_ref_user_ids`` is the
+    # explicit per-bundle grant list (user ids) the owner/privileged added.
+    owner_user_id: Mapped[int | None] = mapped_column(
+        BigIntPk, ForeignKey("ops_users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    config_ref_user_ids: Mapped[list[int] | None] = mapped_column(JSON, nullable=True)
 
     servers: Mapped[list[Server]] = relationship(back_populates="credential")
 

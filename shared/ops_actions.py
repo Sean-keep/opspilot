@@ -285,7 +285,7 @@ def validate_target(source: str, name: str) -> str:
     not proof.
     """
     if source == "systemd":
-        if not _UNIT_RE.match(name):
+        if not _UNIT_RE.fullmatch(name):
             raise OpsActionRefused(f"systemd 单元名不合法, 拒绝操作: {name!r}", code="invalid")
         return name
     if source == "supervisor":
@@ -293,7 +293,7 @@ def validate_target(source: str, name: str) -> str:
         # click — the same widening as bare ``all``, so refuse them too.
         program = name.rsplit(":", 1)[-1].lower()
         if (
-            not _PROGRAM_RE.match(name)
+            not _PROGRAM_RE.fullmatch(name)
             or _normalise(name) in {"all", "*"}
             or program in {"all", "*"}
             or name.endswith(":")

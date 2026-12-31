@@ -27,6 +27,7 @@ from backend.app.applications.schemas import (
 from backend.app.applications.service import ApplicationService
 from backend.app.auth.deps import DbSession, require_permission
 from backend.app.auth.models import User
+from backend.app.auth.service import AuthService
 from backend.app.core.errors import NotFound
 
 router = AppRouter(prefix="/applications", tags=["applications"])
@@ -88,10 +89,13 @@ def update_application(
 def create_environment(
     application_id: int,
     payload: AppEnvironmentCreate,
-    _user: CanUpdate,
+    user: CanUpdate,
     service: ServiceDep,
 ) -> AppEnvironmentOut:
-    row = service.create_environment(application_id, payload)
+    row = service.create_environment(
+        application_id, payload, actor_id=user.id,
+        actor_permissions=AuthService(service.db).permissions_for(user),
+    )
     service.db.commit()
     return AppEnvironmentOut.model_validate(row)
 
@@ -104,7 +108,7 @@ def update_environment(
     application_id: int,
     environment_id: int,
     payload: AppEnvironmentUpdate,
-    _user: CanUpdate,
+    user: CanUpdate,
     service: ServiceDep,
 ) -> AppEnvironmentOut:
     row = service.require_environment_by_id(environment_id)
@@ -114,6 +118,9 @@ def update_environment(
         raise NotFound(
             f"environment {environment_id} is not on application {application_id}"
         )
-    service.update_environment(environment_id, payload)
+    service.update_environment(
+        environment_id, payload, actor_id=user.id,
+        actor_permissions=AuthService(service.db).permissions_for(user),
+    )
     service.db.commit()
     return AppEnvironmentOut.model_validate(row)

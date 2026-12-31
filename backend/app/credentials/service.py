@@ -21,7 +21,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 
 from backend.app.audit.service import write_audit
-from backend.app.core.errors import NotFound, ValidationError
+from backend.app.core.errors import Conflict, Forbidden, NotFound, ValidationError
 from backend.app.core.logging import get_logger
 from backend.app.core.settings import Settings, get_settings
 from backend.app.credentials.models import (
@@ -59,6 +59,8 @@ class CredentialView:
     fingerprint: str
     meta: dict[str, object] | None
     used_at: object
+    owner_user_id: int | None
+    config_ref_user_ids: list[int]
     created_at: object
     updated_at: object
 
@@ -131,16 +133,39 @@ class CredentialService:
             raise NotFound(f"credential {credential_id} not found")
         return row
 
-    def require_config_ref(self, config_ref: str) -> Credential | None:
+    #: Holding this (admin-only in the default roles) may use/claim any
+    #: bundle, including legacy ownerless ones. Operator does not hold it.
+    PRIVILEGED_PERMISSION = "credential.delete"
+
+    @classmethod
+    def _is_privileged(cls, actor_permissions: frozenset[str] | set[str]) -> bool:
+        return cls.PRIVILEGED_PERMISSION in actor_permissions
+
+    @classmethod
+    def can_use_config_ref(
+        cls, row: Credential, *, actor_id: int | None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
+    ) -> bool:
+        if cls._is_privileged(actor_permissions):
+            return True
+        if actor_id is None:
+            return False
+        if row.owner_user_id is not None and row.owner_user_id == actor_id:
+            return True
+        return actor_id in [int(u) for u in (row.config_ref_user_ids or [])]
+
+    def require_config_ref(
+        self, config_ref: str, *, actor_id: int | None = None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
+    ) -> Credential | None:
         """Validate a caller-supplied ``config_ref``; ``""`` means none.
 
-        A ``config_ref`` is a bearer reference to a secret bundle: whoever
-        names it gets its contents delivered to a host. It must therefore
-        resolve to an *active* credential of a bundle kind
-        (:data:`CONFIG_REF_KINDS`) — an SSH key, a retired bundle, or an
-        enumerated ``cred:<id>`` that does not exist are all refused with
-        the same message, so the endpoint is not an existence/kind oracle
-        for probing credential ids.
+        Kind/active checks alone left ``cred:<id>`` a bearer handle: any
+        ``template.apply`` holder could enumerate ids and borrow any
+        env_file bundle. The caller must now also be the bundle's owner,
+        be on its explicit grant list, or hold the privileged permission.
+        Every refusal uses the same message, so the endpoint is not an
+        existence/kind/ownership oracle for probing credential ids.
         """
         ref = (config_ref or "").strip()
         if not ref:
@@ -156,10 +181,112 @@ class CredentialService:
             row is None
             or row.kind not in CONFIG_REF_KINDS
             or row.status != CREDENTIAL_ACTIVE
+            or not self.can_use_config_ref(
+                row, actor_id=actor_id, actor_permissions=actor_permissions
+            )
         ):
             raise ValidationError(
-                "config_ref must reference an active env_file credential bundle"
+                "config_ref must reference an active env_file credential bundle "
+                "you own or have been granted"
             )
+        return row
+
+    def require_bundle_manager(
+        self, credential_id: int, *, actor_id: int | None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
+    ) -> Credential:
+        """Owner/privileged gate for env_file bundle management.
+
+        Rotating, retiring, reclassifying or granting a bundle changes who
+        gets its secrets; a non-owner operator must not do any of those.
+        Non-bundle credentials keep the plain permission gate.
+        """
+        row = self.require(credential_id)
+        if row.kind == CRED_ENV_FILE and not self.can_use_config_ref(
+            row, actor_id=actor_id, actor_permissions=actor_permissions
+        ):
+            raise Forbidden("only the bundle owner or an administrator may manage it")
+        return row
+
+    def grant_config_ref(
+        self, credential_id: int, *, user_id: int, actor_id: int | None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(), revoke: bool = False,
+    ) -> Credential:
+        row = self.require_bundle_manager(
+            credential_id, actor_id=actor_id, actor_permissions=actor_permissions
+        )
+        if row.kind != CRED_ENV_FILE:
+            raise ValidationError("config_ref grants apply to env_file bundles only")
+        from backend.app.auth.models import User
+
+        target = self.session.get(User, user_id)
+        if target is None or target.status != "active":
+            raise ValidationError(f"user {user_id} does not exist or is not active")
+        grants = [int(u) for u in (row.config_ref_user_ids or [])]
+        if revoke:
+            grants = [u for u in grants if u != user_id]
+        elif user_id not in grants and user_id != row.owner_user_id:
+            grants.append(user_id)
+        row.config_ref_user_ids = grants
+        self.session.flush()
+        write_audit(
+            "credential.config_ref_revoke" if revoke else "credential.config_ref_grant",
+            actor_id=actor_id, target_type="credential", target_id=str(row.id),
+            snapshot={"name": row.name, "user_id": user_id},
+        )
+        return row
+
+    def reclassify(
+        self, credential_id: int, *, kind: str, actor_id: int | None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
+    ) -> Credential:
+        """Change a credential's kind — the upgrade path for old bundles.
+
+        Before ``env_file`` existed, config bundles were stored mislabelled
+        (e.g. ``ssh_password``) and config_ref stopped accepting them with
+        no way back. Reclassifying to ``env_file`` decrypts and validates
+        the payload is a JSON string map first; leaving ``env_file`` while
+        an environment still references the bundle is refused. A legacy
+        ownerless bundle claimed this way becomes the actor's.
+        """
+        if kind not in CREDENTIAL_KINDS:
+            raise ValidationError(f"unknown credential kind: {kind!r}")
+        row = self.require(credential_id)
+        # A mislabelled bundle is not env_file yet, so require_bundle_manager
+        # would wave it through; gate on ownership/privilege directly.
+        if not self.can_use_config_ref(
+            row, actor_id=actor_id, actor_permissions=actor_permissions
+        ):
+            raise Forbidden("only the bundle owner or an administrator may reclassify it")
+        if kind == row.kind:
+            return row
+        if kind == CRED_ENV_FILE:
+            _validate_bundle_payload(kind, self._decrypt(row.payload_encrypted))
+        if row.kind == CRED_ENV_FILE:
+            from sqlalchemy import select
+
+            from backend.app.applications.models import AppEnvironment
+
+            in_use = self.session.scalar(
+                select(AppEnvironment.id).where(
+                    AppEnvironment.config_ref == row.secret_ref
+                ).limit(1)
+            )
+            if in_use is not None:
+                raise Conflict(
+                    "an environment still references this bundle as config_ref; "
+                    "point it elsewhere before changing the kind"
+                )
+        old_kind = row.kind
+        row.kind = kind
+        if row.owner_user_id is None and actor_id is not None:
+            row.owner_user_id = actor_id
+        self.session.flush()
+        write_audit(
+            "credential.reclassify", actor_id=actor_id,
+            target_type="credential", target_id=str(row.id),
+            snapshot={"name": row.name, "from_kind": old_kind, "to_kind": kind},
+        )
         return row
 
     def list_all(self, *, include_retired: bool = False) -> list[Credential]:
@@ -183,6 +310,8 @@ class CredentialService:
             fingerprint=row.fingerprint,
             meta=row.meta_json,
             used_at=row.used_at,
+            owner_user_id=row.owner_user_id,
+            config_ref_user_ids=[int(u) for u in (row.config_ref_user_ids or [])],
             created_at=row.created_at,
             updated_at=row.updated_at,
         )
@@ -198,6 +327,7 @@ class CredentialService:
         secret: str,
         description: str = "",
         meta: dict[str, object] | None = None,
+        owner_user_id: int | None = None,
     ) -> Credential:
         if kind not in CREDENTIAL_KINDS:
             raise ValidationError(f"unknown credential kind: {kind!r}")
@@ -216,6 +346,8 @@ class CredentialService:
             secret_ref="",  # filled after we know the id
             fingerprint=public_fingerprint(secret),
             meta_json=meta,
+            owner_user_id=owner_user_id,
+            config_ref_user_ids=[],
         )
         self.session.add(row)
         self.session.flush()

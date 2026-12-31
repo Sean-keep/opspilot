@@ -66,6 +66,10 @@ class OpsTaskListOut(BaseModel):
     # the overview and the type tabs stay stable while filtering.
     counts: dict[str, Any] = Field(default_factory=dict)
     items: list[OpsTaskOut] = Field(default_factory=list)
+    snapshot_id: int | None = None
+    # True when the snapshot is older than the operate/logs age limit:
+    # list stays readable, operate/logs refuse until recollection.
+    snapshot_stale: bool = False
 
 
 class OpsRenameRequest(BaseModel):

@@ -154,6 +154,11 @@ class DeployPort:
             self.exists.add(args[-1])
             return self._ok(argv)
 
+        if head == "getent":
+            host = args[-1]
+            ip = "127.0.0.1" if "internal" in host else "93.184.216.34"
+            return self._ok(argv, f"{ip} STREAM {host}\n")
+
         if head == "curl":
             if "-w" in args:
                 # The health probe reports the status code on stdout.
@@ -833,3 +838,37 @@ class TestTheRunAlwaysEndsTerminal:
 
         db.refresh(run)
         assert run.attempt == 2
+
+
+class TestCancelAfterSwitch:
+    def test_cancel_after_switch_restores_and_says_rolled_back(
+        self, db: Session, settings: Settings
+    ) -> None:
+        """Cancel past switch_current must restore, not just say CANCELLED."""
+        sid = _seed_server(db)
+        task, _run_row, dep = _seed_deployment(db, sid, previous="1.4.1")
+        port = DeployPort(checksum=CHECKSUM)
+        port.admit_release("/opt/opspilot/apps/billing-api", "1.4.1")
+        original_run = port.run
+        flipped = {"done": False}
+
+        def run_and_cancel(ctx: Any, argv: Any, stdin: Any = None) -> Any:
+            result = original_run(ctx, argv, stdin=stdin)
+            tokens = tuple(argv)
+            if (
+                not flipped["done"]
+                and tokens[0] == "mv"
+                and any("current" in t for t in tokens)
+            ):
+                flipped["done"] = True
+                task.cancel_requested_at = utcnow()
+                db.commit()
+            return result
+
+        port.run = run_and_cancel  # type: ignore[method-assign]
+        outcome = _execute(db, settings, port)
+        assert outcome.cancelled or outcome.status == "CANCELLED"
+        record = _deployment(db, dep)
+        assert record["status"] == "ROLLED_BACK", record
+        assert "cancelled after switch_current" in record["error_detail"]
+        assert port.links["/opt/opspilot/apps/billing-api/current"] == "releases/1.4.1"

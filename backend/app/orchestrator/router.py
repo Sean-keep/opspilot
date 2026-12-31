@@ -164,8 +164,11 @@ def _require_replay_permission(service: TaskService, user: User, task: Any) -> N
             )
     params = dict(task.params_json or {})
     if params.get("config_ref"):
+        # Replay is a fresh borrow: the replayer must own / be granted the
+        # bundle (or be privileged), not merely hold task.retry.
         CredentialService(service.session).require_config_ref(
-            str(params.get("config_ref") or "")
+            str(params.get("config_ref") or ""), actor_id=user.id,
+            actor_permissions=auth.permissions_for(user),
         )
 
 
@@ -286,7 +289,10 @@ def _rebuild_template_params(
     if not isinstance(inputs, dict) or not isinstance(config_ref, str):
         raise ValidationError("template.apply inputs must be an object, config_ref a string")
 
-    CredentialService(service.session).require_config_ref(config_ref)
+    CredentialService(service.session).require_config_ref(
+        config_ref, actor_id=user.id,
+        actor_permissions=AuthService(service.session).permissions_for(user),
+    )
     catalog = CatalogService(service.session)
     template = catalog.get_by_name(name)
     if template is None:

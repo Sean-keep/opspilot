@@ -112,7 +112,9 @@ class ApplicationService:
         return row
 
     def create_environment(
-        self, application_id: int, payload: AppEnvironmentCreate
+        self, application_id: int, payload: AppEnvironmentCreate, *,
+        actor_id: int | None = None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
     ) -> AppEnvironment:
         self.require(application_id)
         try:
@@ -126,18 +128,28 @@ class ApplicationService:
 
         # The environment's config_ref is what deployments borrow secrets
         # through; it must be an active env_file bundle, not any cred:<id>.
-        CredentialService(self.db).require_config_ref(payload.config_ref)
+        CredentialService(self.db).require_config_ref(
+            payload.config_ref, actor_id=actor_id, actor_permissions=actor_permissions
+        )
         row = AppEnvironment(application_id=application_id, **payload.model_dump())
         self.db.add(row)
         self.db.flush()
         return row
 
     def update_environment(
-        self, environment_id: int, payload: AppEnvironmentUpdate
+        self, environment_id: int, payload: AppEnvironmentUpdate, *,
+        actor_id: int | None = None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
     ) -> AppEnvironment:
         row = self.require_environment_by_id(environment_id)
-        if payload.config_ref is not None:
-            CredentialService(self.db).require_config_ref(payload.config_ref)
+        if payload.config_ref is not None and payload.config_ref != row.config_ref:
+            # Only a *change* of bundle needs ownership; re-saving the same
+            # ref (or editing other fields) must not lock out a colleague
+            # who legitimately maintains this environment.
+            CredentialService(self.db).require_config_ref(
+                payload.config_ref, actor_id=actor_id,
+                actor_permissions=actor_permissions,
+            )
         for field, value in payload.model_dump(exclude_unset=True).items():
             setattr(row, field, value)
         self.db.flush()

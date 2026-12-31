@@ -35,6 +35,21 @@ class CredentialCreate(BaseModel):
         return v
 
 
+class CredentialReclassify(BaseModel):
+    kind: str = Field(max_length=32)
+
+    @field_validator("kind")
+    @classmethod
+    def _known_kind(cls, v: str) -> str:
+        if v not in CREDENTIAL_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(CREDENTIAL_KINDS)}")
+        return v
+
+
+class ConfigRefGrant(BaseModel):
+    user_id: int = Field(gt=0)
+
+
 class CredentialRotate(BaseModel):
     secret: str = Field(min_length=1, max_length=32768)
 
@@ -53,5 +68,7 @@ class CredentialOut(BaseModel):
     fingerprint: str
     meta: dict[str, Any] | None
     used_at: dt.datetime | None
+    owner_user_id: int | None = None
+    config_ref_user_ids: list[int] = Field(default_factory=list)
     created_at: dt.datetime
     updated_at: dt.datetime

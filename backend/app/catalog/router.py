@@ -176,6 +176,33 @@ def validate_version(
     return TemplateValidateResult(**service.validate_version(template.name, version))
 
 
+@router.post(
+    "/{template_id}/versions/{version}/mark-tested", response_model=TemplateVersionOut
+)
+def mark_tested_version(
+    template_id: int,
+    version: str,
+    user: CanPublish,
+    service: ServiceDep,
+    notes: str = "",
+) -> TemplateVersionOut:
+    """VALIDATED -> TESTED (re-validates). Without this, publish 409'd forever."""
+    template = _require_version(service, template_id, version)
+    row = _map_conflict(
+        lambda: service.mark_tested(template.name, version, notes=notes)
+    )
+    service.db.commit()
+    write_audit(
+        "template.mark_tested",
+        actor_id=user.id,
+        actor_name=user.username,
+        target_type="template_version",
+        target_id=f"{template.name}@{version}",
+        detail=notes,
+    )
+    return _version_out(row)
+
+
 @router.post("/{template_id}/versions/{version}/publish", response_model=TemplateVersionOut)
 def publish_version(
     template_id: int,
@@ -271,7 +298,10 @@ def apply_version(
 
     # config_ref is a bearer reference to a secret bundle: it must resolve
     # to an active env_file credential, never an arbitrary cred:<id>.
-    CredentialService(service.db).require_config_ref(payload.config_ref)
+    CredentialService(service.db).require_config_ref(
+        payload.config_ref, actor_id=user.id,
+        actor_permissions=AuthService(service.db).permissions_for(user),
+    )
     body = _map_conflict(
         lambda: service.build_apply_params(
             template.name,

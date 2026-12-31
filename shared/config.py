@@ -126,6 +126,12 @@ class Settings(BaseSettings):
     #: executing, and a mismatch means queued work is refused at run time.
     ops_operate_critical_allowlist: str = ""
 
+    #: How old the latest discovery snapshot may be for operate/logs.
+    #: A months-old snapshot must not authorise stopping a service that
+    #: may have been repurposed since; refresh collection instead.
+    #: API and worker must agree (worker re-checks before executing).
+    ops_snapshot_max_age_seconds: int = Field(default=86400, ge=60, le=604800)
+
     # -- retention -------------------------------------------------------
     log_retention_days: int = Field(default=30, ge=1, le=3650)
     log_max_bytes_per_run: int = Field(default=10 * 1024 * 1024, ge=1024)

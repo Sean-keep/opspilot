@@ -36,7 +36,7 @@ from backend.app.audit.service import RESULT_DENIED, RESULT_SUCCESS, write_audit
 from backend.app.auth.deps import CurrentUser, DbSession, require_permission
 from backend.app.auth.models import User
 from backend.app.auth.service import AuthService
-from backend.app.core.errors import Forbidden, NotFound, ValidationError
+from backend.app.core.errors import Conflict, Forbidden, NotFound, ValidationError
 from backend.app.core.settings import get_settings
 from backend.app.inventory.service import InventoryService
 from backend.app.opsmgmt.models import OPS_SOURCES
@@ -207,7 +207,14 @@ def _resolve_or_deny(
     server_id: int,
     ops_task_id: str,
 ) -> ResolvedOpsTask:
-    resolved = service.resolve_task(server_id, ops_task_id)
+    try:
+        resolved = service.resolve_task(server_id, ops_task_id)
+    except Conflict as exc:
+        _audit_denied(
+            audit_action, user, server_id=server_id, detail=str(exc),
+            snapshot={"server_id": server_id, "ops_task_id": ops_task_id},
+        )
+        raise
     if resolved is None:
         _audit_denied(
             audit_action,
@@ -295,6 +302,11 @@ def _enqueue_ops_job(
             "action": action,
             "actor_id": user.id,
             "actor_name": user.username,
+            "snapshot_id": resolved.snapshot_id,
+            "snapshot_collected_at": (
+                resolved.snapshot_collected_at.isoformat()
+                if resolved.snapshot_collected_at else None
+            ),
             **extra_params,
         },
         server_ids=[row.id],
