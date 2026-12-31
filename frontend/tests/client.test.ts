@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiError, apiRequest, getStoredToken, setStoredToken } from '@/api/client'
+import {
+  ApiError,
+  NetworkError,
+  apiRequest,
+  getStoredToken,
+  setStoredToken,
+} from '@/api/client'
 
 function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
@@ -94,5 +100,45 @@ describe('apiClient', () => {
     expect(window.localStorage.getItem('opspilot.access_token')).toBe('abc')
     setStoredToken(null)
     expect(window.localStorage.getItem('opspilot.access_token')).toBeNull()
+  })
+})
+
+describe('apiClient timeout', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('aborts a hung request and surfaces a timeout NetworkError', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('aborted', 'AbortError'))
+            })
+          }),
+      ),
+    )
+    const pending = apiRequest('/api/v1/tasks', { timeoutMs: 5_000 }).catch(
+      (e: unknown) => e,
+    )
+    await vi.advanceTimersByTimeAsync(5_000)
+    const err = await pending
+    expect(err).toBeInstanceOf(NetworkError)
+    expect((err as Error).message).toContain('timed out')
+  })
+
+  it('passes a signal to fetch even without a caller signal', async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init?: RequestInit): Promise<Response> =>
+        jsonResponse(200, { ok: true }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    await apiRequest('/api/v1/tasks')
+    const init = fetchMock.mock.calls[0]![1] as RequestInit
+    expect(init.signal).toBeInstanceOf(AbortSignal)
   })
 })

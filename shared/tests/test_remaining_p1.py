@@ -113,3 +113,55 @@ def test_package_names_fullmatch_not_prefix() -> None:
     for bad in (["nginx\n"], ["nginx;id"], ["nginx "], ["NGINX"]):
         with pytest.raises(ValidationError):
             adapter.validate_python(bad)
+
+
+def test_mapped_and_nat64_metadata_refused() -> None:
+    from shared.actions.builtin import check_url
+
+    for addr in (
+        "::ffff:169.254.169.254",   # IPv4-mapped metadata
+        "64:ff9b::a9fe:a9fe",       # NAT64 well-known prefix -> 169.254.169.254
+        "64:ff9b:1::a9fe:a9fe",     # local-use NAT64: whole prefix refused
+        "::ffff:10.0.0.5",          # mapped private
+        "64:ff9b::a00:5",           # NAT64 -> 10.0.0.5
+        "2002:a9fe:a9fe::1",        # 6to4 relay = metadata address
+    ):
+        with pytest.raises(ValueError):
+            check_resolved_addresses(
+                "https://artifacts.example.com/a.tgz", [addr],
+                purpose="artifact",
+                allowed_hosts=frozenset({"*.example.com"}),
+            )
+        with pytest.raises(ValueError):
+            check_url(f"http://[{addr}]/latest/meta-data/", purpose="artifact")
+    # Mapped public address is still public.
+    assert check_resolved_addresses(
+        "https://artifacts.example.com/a.tgz", ["::ffff:93.184.216.34"],
+        purpose="artifact", allowed_hosts=frozenset({"*.example.com"}),
+    ) == "::ffff:93.184.216.34"
+
+
+def test_health_dual_stack_loopback() -> None:
+    from shared.actions.builtin import check_url
+
+    # Literal [::1] health URL and dual-stack answers are loopback.
+    assert check_url("http://[::1]:8080/healthz", purpose="health")
+    assert check_url("http://[::ffff:127.0.0.1]:8080/healthz", purpose="health")
+    # Even with only the v4 CIDR configured (existing deployments).
+    assert check_url(
+        "http://[::1]:8080/healthz", purpose="health",
+        allowed_cidrs=("127.0.0.0/8",),
+    )
+    pin = check_resolved_addresses(
+        "http://app.internal:8080/healthz", ["::1", "127.0.0.1"],
+        purpose="health", allowed_cidrs=("127.0.0.0/8",),
+    )
+    assert pin == "127.0.0.1"  # prefer the v4 loopback pin
+    # Non-loopback v6 health targets still refuse.
+    with pytest.raises(ValueError):
+        check_url("http://[fd00::1]:8080/healthz", purpose="health")
+    with pytest.raises(ValueError):
+        check_resolved_addresses(
+            "http://app.internal:8080/healthz", ["::ffff:10.0.0.5"],
+            purpose="health",
+        )

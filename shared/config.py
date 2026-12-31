@@ -108,7 +108,7 @@ class Settings(BaseSettings):
     artifact_allowed_hosts: str = ""
     #: CIDRs a health-check target IP literal may fall in when it is not a
     #: public address. Loopback only by default; widen for LAN health URLs.
-    healthcheck_allowed_cidrs: str = "127.0.0.0/8"
+    healthcheck_allowed_cidrs: str = "127.0.0.0/8,::1/128"
 
     #: Remote path prefixes a template is allowed to **write** to. Empty means
     #: "use the defaults in ``shared.actions.render``"; a non-empty value

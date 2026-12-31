@@ -154,6 +154,29 @@ class CredentialService:
             return True
         return actor_id in [int(u) for u in (row.config_ref_user_ids or [])]
 
+    @classmethod
+    def can_manage_config_ref(
+        cls, row: Credential, *, actor_id: int | None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
+    ) -> bool:
+        """Manage = owner or privileged. A grant is *use* only.
+
+        Granting used to imply managing: a granted operator could
+        re-grant to anyone, revoke others, rotate the payload or
+        reclassify the bundle — quietly widening who receives the
+        secrets. ``can_use`` (borrow for a deploy/template) and
+        ``can_manage`` (change who/what the bundle is) are separate.
+        Ownerless legacy bundles are manageable by privileged holders
+        only, exactly as before.
+        """
+        if cls._is_privileged(actor_permissions):
+            return True
+        return (
+            actor_id is not None
+            and row.owner_user_id is not None
+            and row.owner_user_id == actor_id
+        )
+
     def require_config_ref(
         self, config_ref: str, *, actor_id: int | None = None,
         actor_permissions: frozenset[str] | set[str] = frozenset(),
@@ -202,7 +225,7 @@ class CredentialService:
         Non-bundle credentials keep the plain permission gate.
         """
         row = self.require(credential_id)
-        if row.kind == CRED_ENV_FILE and not self.can_use_config_ref(
+        if row.kind == CRED_ENV_FILE and not self.can_manage_config_ref(
             row, actor_id=actor_id, actor_permissions=actor_permissions
         ):
             raise Forbidden("only the bundle owner or an administrator may manage it")
@@ -254,7 +277,8 @@ class CredentialService:
         row = self.require(credential_id)
         # A mislabelled bundle is not env_file yet, so require_bundle_manager
         # would wave it through; gate on ownership/privilege directly.
-        if not self.can_use_config_ref(
+        # Manage, not use: a granted borrower must not reclassify either.
+        if not self.can_manage_config_ref(
             row, actor_id=actor_id, actor_permissions=actor_permissions
         ):
             raise Forbidden("only the bundle owner or an administrator may reclassify it")

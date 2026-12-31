@@ -56,6 +56,7 @@ from shared.redaction import redact, redact_params, redact_text
 from shared.task_protocol import (
     IDEMPOTENCY_DESTRUCTIVE,
     IDEMPOTENCY_SAFE,
+    RUN_ACTIVE,
     RUN_CANCELLED,
     RUN_CANCELLING,
     RUN_EXECUTING,
@@ -78,7 +79,8 @@ from shared.templates import (
     TemplateSpec,
     plan_template_apply,
 )
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 log = get_logger(__name__)
@@ -160,6 +162,11 @@ class Runner:
         )
         self._seq = 0
         self._lease_lost = threading.Event()
+        # The attempt this execution is running as. Fencing keys on it:
+        # after a human retry bumps attempt (and another worker — possibly
+        # with the same worker_id — re-claims), a zombie execution of the
+        # old attempt must not write side effects or terminal state.
+        self._attempt: int | None = None
 
     @contextmanager
     def _heartbeat_thread(self, run_id: int) -> Iterator[None]:
@@ -175,6 +182,7 @@ class Runner:
         ``lease_owner`` anyway, so a stale worker cannot overwrite the
         state whoever took the run settled on.
         """
+        attempt = self._attempt
         self._lease_lost.clear()
         stop = threading.Event()
         interval = max(
@@ -194,6 +202,7 @@ class Runner:
                             owner=self.worker_id,
                             run_ids=[run_id],
                             lease_seconds=self.settings.lease_seconds,
+                            attempts={run_id: attempt} if attempt is not None else None,
                         )
                 except Exception:
                     # A transient DB error must not kill the heartbeat;
@@ -223,6 +232,61 @@ class Runner:
         )
 
     # ------------------------------------------------------------------
+    # Fencing: side effects only while we still hold this attempt's lease
+    # ------------------------------------------------------------------
+    def _expected_attempt(self, run: TaskRun | None = None) -> int | None:
+        if self._attempt is not None:
+            return self._attempt
+        return int(run.attempt) if run is not None else None
+
+    @contextmanager
+    def _fence(
+        self, run_id: int, attempt: int | None = None, *, settle: bool = False
+    ) -> Iterator[bool]:
+        """Lock the run row iff this execution still owns it.
+
+        ``SELECT ... WHERE id AND lease_owner=me AND attempt=mine AND
+        status IN RUN_ACTIVE FOR UPDATE``; the caller writes its side
+        effect in the same transaction and commits before exiting, so
+        the check and the write are atomic against recovery/retry.
+        Yields False (transaction rolled back) when the lease/attempt
+        is gone — the caller must then write nothing.
+
+        ``settle=True`` is for deployment-record settlement, which also
+        runs *after* this run reached a terminal state (lease already
+        released): then attempt must still match and the owner must be
+        us or nobody. A different owner, or a newer attempt, refuses.
+        """
+        expected = attempt if attempt is not None else self._attempt
+        conditions = [TaskRun.id == run_id]
+        if expected is not None:
+            conditions.append(TaskRun.attempt == expected)
+        if settle:
+            conditions.append(
+                or_(
+                    (TaskRun.status.in_(sorted(RUN_ACTIVE)))
+                    & (TaskRun.lease_owner == self.worker_id),
+                    (TaskRun.status.in_(sorted(RUN_TERMINAL)))
+                    & (TaskRun.lease_owner.in_([self.worker_id, ""])),
+                )
+            )
+        else:
+            conditions.append(TaskRun.lease_owner == self.worker_id)
+            conditions.append(TaskRun.status.in_(sorted(RUN_ACTIVE)))
+        row = self.session.execute(
+            select(TaskRun.id).where(*conditions).with_for_update()
+        ).scalar_one_or_none()
+        if row is None:
+            self.session.rollback()
+            yield False
+            return
+        try:
+            yield True
+        except Exception:
+            self.session.rollback()
+            raise
+
+    # ------------------------------------------------------------------
     # Logging
     # ------------------------------------------------------------------
     def _next_seq(self, run_id: int) -> int:
@@ -240,20 +304,29 @@ class Runner:
         level: str = "info",
         stream: str = "system",
         step_id: int | None = None,
-    ) -> None:
-        """Append one log line. The message is redacted before it is stored."""
-        self.session.add(
-            TaskLog(
-                run_id=run_id,
-                step_id=step_id,
-                seq=self._next_seq(run_id),
-                ts=utcnow(),
-                level=level,
-                stream=stream,
-                message=redact_text(message)[:8000],
+    ) -> bool:
+        """Append one log line. The message is redacted before it is stored.
+
+        Fenced: a zombie execution whose lease/attempt was taken away
+        writes no log lines into the new attempt's record. Returns
+        whether the line landed.
+        """
+        with self._fence(run_id) as owned:
+            if not owned:
+                return False
+            self.session.add(
+                TaskLog(
+                    run_id=run_id,
+                    step_id=step_id,
+                    seq=self._next_seq(run_id),
+                    ts=utcnow(),
+                    level=level,
+                    stream=stream,
+                    message=redact_text(message)[:8000],
+                )
             )
-        )
-        self.session.commit()
+            self.session.commit()
+        return True
 
     # ------------------------------------------------------------------
     # Cancellation
@@ -289,7 +362,8 @@ class Runner:
         requested_at: dt.datetime | None,
         signal_sent: bool,
         remote_exit: int | None,
-    ) -> None:
+        run: TaskRun | None = None,
+    ) -> bool:
         """Store what we actually did to stop the remote work.
 
         Only changing the database row and calling it cancelled is not
@@ -304,8 +378,15 @@ class Runner:
             "handled_by": self.worker_id,
         }
         scrubbed = redact(payload)
-        step.result_json = scrubbed if isinstance(scrubbed, dict) else {"value": scrubbed}
-        self.session.commit()
+        run_id = int(run.id) if run is not None else int(step.run_id)
+        with self._fence(run_id, self._expected_attempt(run)) as owned:
+            if not owned:
+                return False
+            step.result_json = (
+                scrubbed if isinstance(scrubbed, dict) else {"value": scrubbed}
+            )
+            self.session.commit()
+        return True
 
     # ------------------------------------------------------------------
     # Execution
@@ -314,8 +395,18 @@ class Runner:
         run = self.session.get(TaskRun, claimed.run_id)
         if run is None:
             return RunOutcome(RUN_FAILED, "run vanished before execution")
-        if run.lease_owner != self.worker_id:
+        self.session.refresh(run)
+        # Entry fence: the claim we were handed must still be the live
+        # one — same owner, same attempt, still active. A stale claim
+        # (recovered, retried, resolved meanwhile) executes nothing and
+        # writes nothing.
+        if (
+            run.lease_owner != self.worker_id
+            or int(run.attempt) != int(claimed.attempt)
+            or run.status not in RUN_ACTIVE
+        ):
             return RunOutcome(RUN_FAILED, "lease lost before execution")
+        self._attempt = int(claimed.attempt)
 
         if claimed.kind not in SUPPORTED_KINDS:
             return self._fail(run, f"unsupported task kind {claimed.kind!r}")
@@ -332,7 +423,10 @@ class Runner:
 
         if not self._advance(run, RUN_EXECUTING):
             return RunOutcome(RUN_FAILED, "lease lost before execution")
-        self._open_attempt(run)
+        try:
+            self._open_attempt(run)
+        except RunBlocked:
+            return RunOutcome(RUN_FAILED, "lease lost before execution")
 
         if self._cancel_requested(run.id):
             outcome = self._cancel_before_work(run)
@@ -397,7 +491,7 @@ class Runner:
             RUN_CANCELLED: "CANCELLED",
         }[run.status]
         self._deployment_finished(
-            deployment_id, status, outcome.detail, run_id=int(run.id)
+            deployment_id, status, outcome.detail, run_id=int(run.id), run=run
         )
 
     # ------------------------------------------------------------------
@@ -499,19 +593,19 @@ class Runner:
             # evidence and let the cancel win — without pretending the facts
             # were not collected, and without walking a CANCELLING run forward
             # into VERIFYING.
-            step.duration_ms = duration
             self._record_cancel_evidence(
-                step, requested_at=run.finished_at, signal_sent=False, remote_exit=0
+                step, requested_at=run.finished_at, signal_sent=False,
+                remote_exit=0, run=run,
             )
-            step.status = "SUCCESS"
-            step.finished_at = utcnow()
-            step.result_json = {
-                **(step.result_json or {}),
-                "collected": True,
-                "os": facts.os_name,
-                "arch": facts.arch,
-            }
-            self.session.commit()
+            self._close_step(
+                step, "SUCCESS", run=run, duration_ms=duration,
+                result_json={
+                    **(step.result_json or {}),
+                    "collected": True,
+                    "os": facts.os_name,
+                    "arch": facts.arch,
+                },
+            )
             self.log(run.id, "cancel arrived after collection finished; facts stored")
             return self._cancel_during_step(run, step, signal_sent=False, remote_exit=0)
 
@@ -580,10 +674,10 @@ class Runner:
             )
             # Not _fail_step: that mirrors onto last_check_*, which belongs
             # to server.check and must not flap because discovery failed.
-            step.status = "FAILED"
-            step.finished_at = utcnow()
-            step.result_json = {**(step.result_json or {}), "error": detail}
-            self.session.commit()
+            self._close_step(
+                step, "FAILED", run=run, duration_ms=duration,
+                result_json={**(step.result_json or {}), "error": detail},
+            )
             return self._fail(run, detail)
 
         duration = int((time.monotonic() - started) * 1000)
@@ -591,14 +685,18 @@ class Runner:
         if self._cancel_requested(run.id):
             # Collection is read-only and already landed; keep the snapshot
             # (it is true data) but let the cancel win the run status.
-            step.duration_ms = duration
             self._record_cancel_evidence(
-                step, requested_at=run.finished_at, signal_sent=False, remote_exit=0
+                step, requested_at=run.finished_at, signal_sent=False,
+                remote_exit=0, run=run,
             )
-            step.status = "SUCCESS"
-            step.finished_at = utcnow()
-            step.result_json = {"collected": True, "items": len(result.items)}
-            self.session.commit()
+            self._close_step(
+                step, "SUCCESS", run=run, duration_ms=duration,
+                result_json={
+                    **(step.result_json or {}),
+                    "collected": True,
+                    "items": len(result.items),
+                },
+            )
             self._store_ops_snapshot(
                 run,
                 status=result.status,
@@ -618,19 +716,17 @@ class Runner:
         counts: dict[str, int] = {}
         for item in result.items:
             counts[item.source] = counts.get(item.source, 0) + 1
-        step.status = "SUCCESS"
-        step.finished_at = utcnow()
-        step.duration_ms = duration
-        step.exit_code = 0
         # Counts only: item detail carries full command lines, and step
         # results are readable by anyone with task.read.
-        step.result_json = {
-            "status": result.status,
-            "items": len(result.items),
-            "counts": counts,
-            "source_errors": sorted(result.errors),
-        }
-        self.session.commit()
+        self._close_step(
+            step, "SUCCESS", run=run, duration_ms=duration, exit_code=0,
+            result_json={
+                "status": result.status,
+                "items": len(result.items),
+                "counts": counts,
+                "source_errors": sorted(result.errors),
+            },
+        )
         self.log(
             run.id,
             f"discovered {len(result.items)} ops tasks "
@@ -648,10 +744,29 @@ class Runner:
         payload: dict[str, Any] | None,
         error_detail: str = "",
         collected_at: dt.datetime | None = None,
-    ) -> None:
+    ) -> bool:
         # Snapshot table is API-owned; writing it here is a plain insert,
-        # same pattern as ops_server_facts.
+        # same pattern as ops_server_facts. Fenced: a zombie discovery
+        # must not overwrite the snapshot a newer attempt collected.
         now = utcnow()
+        with self._fence(run.id, self._expected_attempt(run)) as owned:
+            if not owned:
+                return False
+            return self._insert_ops_snapshot(
+                run, status=status, payload=payload,
+                error_detail=error_detail, collected_at=collected_at, now=now,
+            )
+
+    def _insert_ops_snapshot(
+        self,
+        run: TaskRun,
+        *,
+        status: str,
+        payload: dict[str, Any] | None,
+        error_detail: str,
+        collected_at: dt.datetime | None,
+        now: dt.datetime,
+    ) -> bool:
         self.session.execute(
             text(
                 """
@@ -674,6 +789,7 @@ class Runner:
             },
         )
         self.session.commit()
+        return True
 
     # ------------------------------------------------------------------
     # Ops operate / logs (运维管理启停与日志)
@@ -713,48 +829,62 @@ class Runner:
             step: TaskStep | None = None,
             duration: int = 0,
         ) -> RunOutcome:
-            self._store_ops_result(
-                run,
-                kind="logs" if is_logs else "action",
-                source=effective_source or source,
-                raw_name=effective_name or str(params.get("raw_name") or ""),
-                action=action or ("logs" if is_logs else ""),
-                status=status,
-                detail=detail,
-                output=output,
-                truncated=truncated,
-                lines_returned=lines_returned,
-                actor_name=actor_name,
-            )
-            self._store_ops_audit(
-                run,
-                audit_action=audit_action,
-                actor_id=actor_id,
-                actor_name=actor_name,
-                result=status,
-                detail=detail,
-                snapshot={
-                    "server_id": run.server_id,
-                    "source": source,
-                    "raw_name": str(params.get("raw_name") or ""),
-                    "effective_source": effective_source,
-                    "effective_name": effective_name,
-                    "action": action,
-                },
-            )
-            if step is not None:
-                step.status = "SUCCESS" if status == "success" else "FAILED"
-                step.finished_at = utcnow()
-                step.duration_ms = duration
-                step.exit_code = 0 if status == "success" else 1
-                # Metadata only — never log text or remote stderr.
-                step.result_json = {
-                    "action": action,
-                    "source": effective_source,
-                    "status": status,
-                    "lines_returned": lines_returned,
-                    "truncated": truncated,
-                }
+            # Result + audit + step close in ONE fenced transaction: a
+            # zombie whose lease/attempt was taken away writes none of
+            # them (previously each committed separately, unfenced, so a
+            # stale worker could overwrite the new attempt's result and
+            # audit trail after a human retry).
+            with self._fence(run.id, self._expected_attempt(run)) as owned:
+                if not owned:
+                    return RunOutcome(
+                        RUN_FAILED, "lease lost; ops result not written"
+                    )
+                self._store_ops_result(
+                    run,
+                    kind="logs" if is_logs else "action",
+                    source=effective_source or source,
+                    raw_name=effective_name or str(params.get("raw_name") or ""),
+                    action=action or ("logs" if is_logs else ""),
+                    status=status,
+                    detail=detail,
+                    output=output,
+                    truncated=truncated,
+                    lines_returned=lines_returned,
+                    actor_name=actor_name,
+                    _in_fenced_txn=True,
+                )
+                self._store_ops_audit(
+                    run,
+                    audit_action=audit_action,
+                    actor_id=actor_id,
+                    actor_name=actor_name,
+                    result=status,
+                    detail=detail,
+                    snapshot={
+                        "server_id": run.server_id,
+                        "source": source,
+                        "raw_name": str(params.get("raw_name") or ""),
+                        "effective_source": effective_source,
+                        "effective_name": effective_name,
+                        "action": action,
+                    },
+                    _in_fenced_txn=True,
+                )
+                if step is not None:
+                    self._close_step_in_txn(
+                        step,
+                        "SUCCESS" if status == "success" else "FAILED",
+                        duration_ms=duration,
+                        exit_code=0 if status == "success" else 1,
+                        # Metadata only — never log text or remote stderr.
+                        result_json={
+                            "action": action,
+                            "source": effective_source,
+                            "status": status,
+                            "lines_returned": lines_returned,
+                            "truncated": truncated,
+                        },
+                    )
                 self.session.commit()
             if status == "success":
                 self.log(
@@ -807,6 +937,12 @@ class Runner:
         )
         if self._cancel_requested(run.id):
             return self._cancel_during_step(run, step, signal_sent=False, remote_exit=None)
+
+        # Last fence before the remote side effect: if the lease/attempt
+        # was taken away while validating, do not restart/stop anything
+        # or fetch logs on behalf of a dead attempt.
+        if not self._heartbeat(run):
+            return RunOutcome(RUN_FAILED, "lease lost before ops action")
 
         started = time.monotonic()
         try:
@@ -962,7 +1098,21 @@ class Runner:
         truncated: bool,
         lines_returned: int,
         actor_name: str,
-    ) -> None:
+        _in_fenced_txn: bool = False,
+    ) -> bool:
+        if not _in_fenced_txn:
+            with self._fence(run.id, self._expected_attempt(run)) as owned:
+                if not owned:
+                    return False
+                ok = self._store_ops_result(
+                    run, kind=kind, source=source, raw_name=raw_name,
+                    action=action, status=status, detail=detail,
+                    output=output, truncated=truncated,
+                    lines_returned=lines_returned, actor_name=actor_name,
+                    _in_fenced_txn=True,
+                )
+                self.session.commit()
+                return ok
         now = utcnow().replace(tzinfo=None)
         # Cap at the shared 256KB log limit in bytes (MEDIUMTEXT holds it;
         # never let an oversized output fail the insert after the action ran).
@@ -1007,7 +1157,8 @@ class Runner:
                 "now": now,
             },
         )
-        self.session.commit()
+        # Caller commits when merging into its fenced transaction.
+        return True
 
     def _store_ops_audit(
         self,
@@ -1019,7 +1170,19 @@ class Runner:
         result: str,
         detail: str,
         snapshot: dict[str, Any],
-    ) -> None:
+        _in_fenced_txn: bool = False,
+    ) -> bool:
+        if not _in_fenced_txn:
+            with self._fence(run.id, self._expected_attempt(run)) as owned:
+                if not owned:
+                    return False
+                ok = self._store_ops_audit(
+                    run, audit_action=audit_action, actor_id=actor_id,
+                    actor_name=actor_name, result=result, detail=detail,
+                    snapshot=snapshot, _in_fenced_txn=True,
+                )
+                self.session.commit()
+                return ok
         # Audit table is API-owned; plain insert, same pattern as the
         # snapshot table. The worker records the executed outcome; the
         # API already recorded the queueing (and any refusal to queue).
@@ -1052,7 +1215,7 @@ class Runner:
                 "now": now,
             },
         )
-        self.session.commit()
+        return True
 
     # ------------------------------------------------------------------
     # Deployment
@@ -1096,7 +1259,7 @@ class Runner:
         # made every target after the first fail the record check above
         # ("belongs to task <run1>"), so multi-target deploys could never
         # finish.
-        self._deployment_started(deployment_id, run.task_id)
+        self._deployment_started(deployment_id, run.task_id, run=run)
         self.log(
             run.id,
             f"{plan.kind} of release {inputs.release_id} "
@@ -1109,7 +1272,7 @@ class Runner:
             outcome = self._run_plan_steps(run, plan.steps, ctx, port, defer_cancel=True)
 
             if outcome is None:
-                self._deployment_finished(deployment_id, "SUCCEEDED", run_id=run.id)
+                self._deployment_finished(deployment_id, "SUCCEEDED", run_id=run.id, run=run)
                 self.log(run.id, f"release {inputs.release_id} is live")
                 return self._succeed(run, self._last_step(run))
 
@@ -1124,7 +1287,7 @@ class Runner:
                     self._deployment_finished(
                         deployment_id, "CANCELLED",
                         "cancelled before switch_current; live release untouched",
-                        run_id=run.id,
+                        run_id=run.id, run=run
                     )
                     return self._finish_cancel(
                         run, step=None, signal_sent=False, remote_exit=None
@@ -1137,7 +1300,7 @@ class Runner:
                     )
                     self.log(run.id, detail, level="error")
                     self._deployment_finished(
-                        deployment_id, "FAILED", detail, run_id=run.id
+                        deployment_id, "FAILED", detail, run_id=run.id, run=run
                     )
                     return self._finish_cancel(
                         run, step=None, signal_sent=False, remote_exit=None
@@ -1159,14 +1322,14 @@ class Runner:
                         f"complete: {restore_outcome.detail}"
                     )
                     self._deployment_finished(
-                        deployment_id, "FAILED", detail, run_id=run.id
+                        deployment_id, "FAILED", detail, run_id=run.id, run=run
                     )
                 else:
                     self._deployment_finished(
                         deployment_id, "ROLLED_BACK",
                         f"cancelled after switch_current; restored "
                         f"{plan.restore_release_id}",
-                        run_id=run.id,
+                        run_id=run.id, run=run
                     )
                 return self._finish_cancel(
                     run, step=None, signal_sent=False, remote_exit=None
@@ -1180,7 +1343,7 @@ class Runner:
             if failed_index < plan.switch_index:
                 # The live release was never touched.
                 self._deployment_finished(
-                    deployment_id, "FAILED", outcome.detail, run_id=run.id
+                    deployment_id, "FAILED", outcome.detail, run_id=run.id, run=run
                 )
                 return self._fail(
                     run, outcome.detail, failed_step_key=outcome.failed_step_key
@@ -1195,7 +1358,7 @@ class Runner:
                     level="error",
                 )
                 self._deployment_finished(
-                    deployment_id, "FAILED", outcome.detail, run_id=run.id
+                    deployment_id, "FAILED", outcome.detail, run_id=run.id, run=run
                 )
                 return self._fail(
                     run, outcome.detail, failed_step_key=outcome.failed_step_key
@@ -1218,13 +1381,13 @@ class Runner:
                 detail = (
                     f"{outcome.detail}; restore also failed: {restore_outcome.detail}"
                 )
-                self._deployment_finished(deployment_id, "FAILED", detail, run_id=run.id)
+                self._deployment_finished(deployment_id, "FAILED", detail, run_id=run.id, run=run)
                 return self._fail(
                     run, detail, failed_step_key=outcome.failed_step_key
                 )
 
             self._deployment_finished(
-                deployment_id, "ROLLED_BACK", outcome.detail, run_id=run.id
+                deployment_id, "ROLLED_BACK", outcome.detail, run_id=run.id, run=run
             )
             return self._fail(
                 run,
@@ -1339,9 +1502,9 @@ class Runner:
                 if defer_cancel:
                     self._record_cancel_evidence(
                         step, requested_at=run.finished_at,
-                        signal_sent=False, remote_exit=None,
+                        signal_sent=False, remote_exit=None, run=run,
                     )
-                    self._close_step(step, "CANCELLED")
+                    self._close_step(step, "CANCELLED", run=run)
                     return RunOutcome(
                         RUN_CANCELLED, "cancelled", cancelled=True,
                         failed_step_key=item.key,
@@ -1357,7 +1520,7 @@ class Runner:
             except (TransportError, ValueError) as exc:
                 step.duration_ms = int((time.monotonic() - started) * 1000)
                 detail = redact_text(str(exc))
-                self._finish_step_failed(step, detail)
+                self._finish_step_failed(run, step, detail)
                 self.log(run.id, f"{item.key} failed: {detail}", level="error", step_id=step.id)
                 return RunOutcome(
                     RUN_FAILED, f"{item.key}: {detail}", failed_step_key=item.key
@@ -1366,31 +1529,33 @@ class Runner:
             step.duration_ms = int((time.monotonic() - started) * 1000)
             if not result.ok:
                 detail = redact_text(result.summary or f"{item.action} failed")
-                self._finish_step_failed(step, detail, result=result)
+                self._finish_step_failed(run, step, detail, result=result)
                 self.log(run.id, f"{item.key} failed: {detail}", level="error", step_id=step.id)
                 return RunOutcome(
                     RUN_FAILED, f"{item.key}: {detail}", failed_step_key=item.key
                 )
 
-            self._finish_step_ok(step, result)
+            self._finish_step_ok(run, step, result)
             self.log(run.id, f"{item.key}: {result.summary}", step_id=step.id)
         return None
 
-    def _finish_step_ok(self, step: TaskStep, result: Any) -> None:
+    def _finish_step_ok(self, run: TaskRun, step: TaskStep, result: Any) -> None:
         self._close_step(
             step,
             "SUCCESS",
+            run=run,
             exit_code=0,
             duration_ms=step.duration_ms,
             result_json=self._result_snapshot(result),
         )
 
     def _finish_step_failed(
-        self, step: TaskStep, detail: str, *, result: Any = None
+        self, run: TaskRun, step: TaskStep, detail: str, *, result: Any = None
     ) -> None:
         self._close_step(
             step,
             "FAILED",
+            run=run,
             duration_ms=step.duration_ms,
             result_json={
                 **(self._result_snapshot(result) if result is not None else {}),
@@ -1592,9 +1757,23 @@ class Runner:
             out[key] = value
         return out
 
-    def _deployment_started(self, deployment_id: int, task_id: int) -> None:
+    def _deployment_started(
+        self, deployment_id: int, task_id: int, *, run: TaskRun | None = None
+    ) -> None:
         if not deployment_id:
             return
+        if run is not None:
+            # Fence first, in the same transaction as the update below:
+            # a zombie must not re-open (and re-block) a deployment
+            # record for an attempt it no longer owns.
+            with self._fence(run.id, self._expected_attempt(run)) as owned:
+                if not owned:
+                    raise RunBlocked("lease lost before deployment start")
+                self._deployment_started_in_txn(deployment_id, task_id)
+            return
+        self._deployment_started_in_txn(deployment_id, task_id)
+
+    def _deployment_started_in_txn(self, deployment_id: int, task_id: int) -> None:
         # PENDING -> RUNNING for the first target; RUNNING stays RUNNING
         # for later targets of the same task. A retried task re-opens the
         # record to PENDING in the API, but accept the terminal failure
@@ -1602,24 +1781,38 @@ class Runner:
         # re-blocks the environment) instead of deploying "off the books".
         # SUCCEEDED is never re-opened here. task_id only ever fills a
         # NULL or re-states the same task — never another task's id.
-        self.session.execute(
-            text(
-                """
-                UPDATE ops_deployments
-                   SET status = 'RUNNING',
-                       task_id = :tid,
-                       started_at = COALESCE(started_at, UTC_TIMESTAMP(3)),
-                       finished_at = NULL,
-                       updated_at = UTC_TIMESTAMP(3)
-                 WHERE id = :id
-                   AND status IN ('PENDING', 'RUNNING', 'FAILED', 'CANCELLED',
-                                  'ROLLED_BACK')
-                   AND (task_id IS NULL OR task_id = :tid)
-                """
-            ),
-            {"id": deployment_id, "tid": task_id},
-        )
-        self.session.commit()
+        try:
+            self.session.execute(
+                text(
+                    """
+                    UPDATE ops_deployments
+                       SET status = 'RUNNING',
+                           task_id = :tid,
+                           started_at = COALESCE(started_at, :now),
+                           finished_at = NULL,
+                           updated_at = :now
+                     WHERE id = :id
+                       AND status IN ('PENDING', 'RUNNING', 'FAILED', 'CANCELLED',
+                                      'ROLLED_BACK')
+                       AND (task_id IS NULL OR task_id = :tid)
+                    """
+                ),
+                {
+                    "id": deployment_id,
+                    "tid": task_id,
+                    "now": utcnow().replace(tzinfo=None),
+                },
+            )
+            self.session.commit()
+        except IntegrityError as exc:
+            # Re-opening a terminal record collided with the
+            # active-environment mutex: another deployment is live on
+            # this environment, so this one must not start.
+            self.session.rollback()
+            raise RunBlocked(
+                "another deployment is active on this environment; "
+                "refusing to start"
+            ) from exc
 
     def _deployment_finished(
         self,
@@ -1628,6 +1821,7 @@ class Runner:
         detail: str = "",
         *,
         run_id: int | None = None,
+        run: TaskRun | None = None,
     ) -> bool:
         """Settle the deployment record, aggregating across targets.
 
@@ -1647,9 +1841,43 @@ class Runner:
         """
         if not deployment_id:
             return False
+        if run is not None:
+            # Settle fence, same transaction as the record update: the
+            # reporting run must be ours-and-active, or terminal with
+            # our attempt and no other owner. A zombie from an older
+            # attempt settles nothing.
+            with self._fence(
+                run.id, self._expected_attempt(run), settle=True
+            ) as owned:
+                if not owned:
+                    return False
+                return self._deployment_finished_in_txn(
+                    deployment_id, status, detail, run_id=run_id
+                )
+        return self._deployment_finished_in_txn(
+            deployment_id, status, detail, run_id=run_id
+        )
+
+    def _deployment_finished_in_txn(
+        self,
+        deployment_id: int,
+        status: str,
+        detail: str = "",
+        *,
+        run_id: int | None = None,
+    ) -> bool:
+        # Lock the record row (MySQL) so two targets settling at once
+        # fold one at a time instead of overwriting each other.
+        lock = (
+            " FOR UPDATE"
+            if self.session.get_bind().dialect.name == "mysql"
+            else ""
+        )
         row = self.session.execute(
+            # lock is one of two constants chosen by dialect, never input.
             text(
-                "SELECT status, task_id FROM ops_deployments WHERE id = :id"
+                "SELECT status, task_id FROM ops_deployments WHERE id = :id"  # noqa: S608
+                + lock
             ),
             {"id": deployment_id},
         ).mappings().first()
@@ -1658,7 +1886,7 @@ class Runner:
             self.session.rollback()
             return False
 
-        task_id = row["task_id"]
+        task_id: Any = row["task_id"]
         statuses: list[str] = []
         if task_id is not None:
             for other_id, other_status in self.session.execute(
@@ -1687,11 +1915,11 @@ class Runner:
                 text(
                     """
                     UPDATE ops_deployments
-                       SET status = 'RUNNING', updated_at = UTC_TIMESTAMP(3)
+                       SET status = 'RUNNING', updated_at = :now
                      WHERE id = :id AND status IN ('PENDING', 'RUNNING')
                     """
                 ),
-                {"id": deployment_id},
+                {"id": deployment_id, "now": utcnow().replace(tzinfo=None)},
             )
             self.session.commit()
             return False
@@ -1714,12 +1942,13 @@ class Runner:
                 UPDATE ops_deployments
                    SET status = :status,
                        error_detail = :detail,
-                       finished_at = UTC_TIMESTAMP(3),
-                       updated_at = UTC_TIMESTAMP(3)
+                       finished_at = :now,
+                       updated_at = :now
                  WHERE id = :id AND status IN ('PENDING', 'RUNNING')
                 """
             ),
-            {"id": deployment_id, "status": final, "detail": detail[:512]},
+            {"id": deployment_id, "status": final, "detail": detail[:512],
+             "now": utcnow().replace(tzinfo=None)},
         )
         self.session.commit()
         return int(getattr(result, "rowcount", 0) or 0) == 1
@@ -1741,8 +1970,23 @@ class Runner:
             select(func.max(TaskStep.attempt)).where(TaskStep.run_id == run.id)
         )
         if used is not None and int(used) >= int(run.attempt):
-            run.attempt = int(used) + 1
+            new_attempt = int(used) + 1
+            result = self.session.execute(
+                update(TaskRun)
+                .where(
+                    TaskRun.id == run.id,
+                    TaskRun.lease_owner == self.worker_id,
+                    TaskRun.attempt == int(run.attempt),
+                    TaskRun.status.in_(sorted(RUN_ACTIVE)),
+                )
+                .values(attempt=new_attempt)
+            )
+            if int(getattr(result, "rowcount", 0) or 0) != 1:
+                self.session.rollback()
+                raise RunBlocked("lease lost before execution")
             self.session.commit()
+            run.attempt = new_attempt
+            self._attempt = new_attempt
 
     def _heartbeat(self, run: TaskRun) -> bool:
         """Push the lease out mid-run. False means we no longer own the run.
@@ -1756,11 +2000,13 @@ class Runner:
         """
         if self._lease_lost.is_set():
             return False
+        attempt = self._expected_attempt(run)
         renewed = renew_leases(
             self.session,
             owner=self.worker_id,
             run_ids=[run.id],
             lease_seconds=self.settings.lease_seconds,
+            attempts={run.id: attempt} if attempt is not None else None,
         )
         return renewed == 1
 
@@ -1773,10 +2019,11 @@ class Runner:
         idempotency_class: str,
         params: dict[str, Any],
     ) -> TaskStep:
+        attempt = self._expected_attempt(run)
         step = TaskStep(
             run_id=run.id,
             step_key=step_key,
-            attempt=run.attempt,
+            attempt=attempt if attempt is not None else run.attempt,
             action=action,
             status="RUNNING",
             idempotency_class=idempotency_class,
@@ -1786,8 +2033,11 @@ class Runner:
             params_json=redact_params(params),
             started_at=utcnow(),
         )
-        self.session.add(step)
-        self.session.commit()
+        with self._fence(run.id, attempt) as owned:
+            if not owned:
+                raise RunBlocked("lease lost before step start")
+            self.session.add(step)
+            self.session.commit()
         return step
 
     def _store_facts(
@@ -1803,6 +2053,7 @@ class Runner:
         closed = self._close_step(
             step,
             "SUCCESS",
+            run=run,
             duration_ms=duration,
             exit_code=0,
             result_json={
@@ -1819,15 +2070,23 @@ class Runner:
             # on behalf of a run we no longer own.
             return
         clean = scrubbed if isinstance(scrubbed, dict) else {}
-        self._persist_facts_snapshot(run.server_id, facts, raw=clean)
+        self._persist_facts_snapshot(run, facts, raw=clean)
 
-    def _note_check(self, run: TaskRun, status: str, detail: str) -> None:
+    def _note_check(self, run: TaskRun, status: str, detail: str) -> bool:
         """Mirror a failed check onto the server row.
 
         The API no longer runs the check, so nothing else updates
         ``last_check_*``. Keep the column honest for the server list instead of
         leaving the last success frozen on screen while the host is down.
+        Fenced: a zombie must not flap ``last_check_*`` over the verdict
+        of the attempt that replaced it.
         """
+        with self._fence(run.id, self._expected_attempt(run)) as owned:
+            if not owned:
+                return False
+            return self._note_check_in_txn(run, status, detail)
+
+    def _note_check_in_txn(self, run: TaskRun, status: str, detail: str) -> bool:
         self.session.execute(
             text(
                 """
@@ -1847,10 +2106,21 @@ class Runner:
             },
         )
         self.session.commit()
+        return True
 
-    def _persist_facts_snapshot(self, server_id: int, facts: Any, *, raw: dict[str, Any]) -> None:
+    def _persist_facts_snapshot(self, run: TaskRun, facts: Any, *, raw: dict[str, Any]) -> bool:
         # Facts live in the inventory table the API owns. Writing it here is a
-        # plain insert — no API imports, same schema.
+        # plain insert — no API imports, same schema. Fenced like every
+        # other side effect.
+        server_id = run.server_id
+        with self._fence(run.id, self._expected_attempt(run)) as owned:
+            if not owned:
+                return False
+            return self._insert_facts_snapshot(server_id, facts, raw=raw)
+
+    def _insert_facts_snapshot(
+        self, server_id: int, facts: Any, *, raw: dict[str, Any]
+    ) -> bool:
         self.session.execute(
             text(
                 """
@@ -1898,6 +2168,7 @@ class Runner:
             },
         )
         self.session.commit()
+        return True
 
     # ------------------------------------------------------------------
     # Terminal transitions (fenced on lease ownership)
@@ -1913,24 +2184,33 @@ class Runner:
         matches zero rows and the settled state stands — a stale worker
         must never overwrite it with its own late verdict.
         """
+        # Capture the attempt we are executing as *before* expire():
+        # after a retry the row carries the new attempt, and keying the
+        # update on the re-read value would let a zombie settle the new
+        # attempt when the same worker_id re-claimed it.
+        attempt = self._expected_attempt(run)
         self.session.expire(run)
         current = run.status
         if current == status:
-            return run.lease_owner == self.worker_id
+            return (
+                run.lease_owner == self.worker_id
+                and (attempt is None or int(run.attempt) == attempt)
+            )
         try:
             ensure_run_transition(current, status)
         except ValueError:
             # Already terminal / UNKNOWN / otherwise settled elsewhere.
             self.session.rollback()
             return False
+        conditions = [
+            TaskRun.id == run.id,
+            TaskRun.lease_owner == self.worker_id,
+            TaskRun.status == current,
+        ]
+        if attempt is not None:
+            conditions.append(TaskRun.attempt == attempt)
         result = self.session.execute(
-            update(TaskRun)
-            .where(
-                TaskRun.id == run.id,
-                TaskRun.lease_owner == self.worker_id,
-                TaskRun.status == current,
-            )
-            .values(status=status, **values)
+            update(TaskRun).where(*conditions).values(status=status, **values)
         )
         self.session.commit()
         if int(getattr(result, "rowcount", 0) or 0) != 1:
@@ -1941,25 +2221,44 @@ class Runner:
             setattr(run, key, value)
         return True
 
-    def _close_step(self, step: TaskStep, status: str, **values: Any) -> bool:
-        """Close a step only while it is still RUNNING (same fencing idea)."""
+    def _close_step_in_txn(
+        self, step: TaskStep, status: str, **values: Any
+    ) -> bool:
+        """Conditional step close inside the caller's fenced transaction."""
         result = self.session.execute(
             update(TaskStep)
             .where(TaskStep.id == step.id, TaskStep.status == "RUNNING")
             .values(status=status, finished_at=utcnow(), **values)
         )
-        self.session.commit()
         if int(getattr(result, "rowcount", 0) or 0) != 1:
-            self.session.expire(step)
             return False
         step.status = status
         return True
+
+    def _close_step(
+        self, step: TaskStep, status: str, *, run: TaskRun | None = None, **values: Any
+    ) -> bool:
+        """Close a step only while it is RUNNING and we hold the lease."""
+        run_id = int(run.id) if run is not None else int(step.run_id)
+        with self._fence(run_id, self._expected_attempt(run)) as owned:
+            if not owned:
+                return False
+            closed = self._close_step_in_txn(step, status, **values)
+            self.session.commit()
+        if not closed:
+            self.session.expire(step)
+        return closed
 
     def _advance(self, run: TaskRun, status: str) -> bool:
         return self._transition_run(run, status)
 
     def _succeed(self, run: TaskRun, step: TaskStep) -> RunOutcome:
         now = utcnow()
+        # Step close + log are fenced side effects: they must land while
+        # the run is still active and ours, i.e. before the terminal
+        # transition releases the lease.
+        self._close_step(step, "SUCCESS", run=run)
+        self.log(run.id, "run succeeded")
         if not self._transition_run(
             run,
             RUN_SUCCESS,
@@ -1970,8 +2269,6 @@ class Runner:
             return RunOutcome(
                 RUN_FAILED, "lease lost; terminal state not written"
             )
-        self._close_step(step, "SUCCESS")
-        self.log(run.id, "run succeeded")
         return RunOutcome(RUN_SUCCESS)
 
     def _fail(
@@ -1981,6 +2278,7 @@ class Runner:
         *,
         failed_step_key: str = "",
     ) -> RunOutcome:
+        self.log(run.id, f"run failed: {detail}", level="error")
         if not self._transition_run(
             run,
             RUN_FAILED,
@@ -1994,13 +2292,13 @@ class Runner:
                 "lease lost; terminal state not written",
                 failed_step_key=failed_step_key,
             )
-        self.log(run.id, f"run failed: {detail}", level="error")
         return RunOutcome(RUN_FAILED, detail, failed_step_key=failed_step_key)
 
     def _fail_step(self, run: TaskRun, step: TaskStep, detail: str) -> RunOutcome:
         self._close_step(
             step,
             "FAILED",
+            run=run,
             result_json={**(step.result_json or {}), "error": detail},
         )
         self._note_check(run, "failed", detail)
@@ -2041,8 +2339,9 @@ class Runner:
                 requested_at=run.finished_at,
                 signal_sent=signal_sent,
                 remote_exit=remote_exit,
+                run=run,
             )
-            self._close_step(step, "CANCELLED")
+            self._close_step(step, "CANCELLED", run=run)
 
         self.session.expire(run)
         # An in-flight run stops by way of CANCELLING; one that never
@@ -2051,6 +2350,11 @@ class Runner:
             self._transition_run(run, RUN_CANCELLING)
         ):
             return RunOutcome(RUN_FAILED, "lease lost; terminal state not written")
+        self.log(
+            run.id,
+            f"cancelled: remote_signal_sent={signal_sent} "
+            f"remote_exit_after_signal={remote_exit}",
+        )
         if not self._transition_run(
             run,
             RUN_CANCELLED,
@@ -2062,11 +2366,6 @@ class Runner:
             return RunOutcome(
                 RUN_FAILED, "lease lost; terminal state not written"
             )
-        self.log(
-            run.id,
-            f"cancelled: remote_signal_sent={signal_sent} "
-            f"remote_exit_after_signal={remote_exit}",
-        )
         return RunOutcome(RUN_CANCELLED, "cancelled", cancelled=True)
 
     # ------------------------------------------------------------------

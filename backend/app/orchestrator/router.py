@@ -357,6 +357,7 @@ def _submit_deployment(
             deploy_payload,
             actor_id=user.id,
             actor_name=user.username,
+            actor_permissions=AuthService(service.session).permissions_for(user),
             idempotency_key=idempotency_key,
         )
     else:
@@ -376,6 +377,7 @@ def _submit_deployment(
             rollback_payload,
             actor_id=user.id,
             actor_name=user.username,
+            actor_permissions=AuthService(service.session).permissions_for(user),
             idempotency_key=idempotency_key,
         )
     if record.task_id is None:  # pragma: no cover - service always links a task

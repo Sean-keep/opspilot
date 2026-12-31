@@ -21,6 +21,7 @@ from fastapi import Depends, Header, Query, Response, status
 from backend.app.api.routing import AppRouter
 from backend.app.auth.deps import DbSession, require_permission
 from backend.app.auth.models import User
+from backend.app.auth.service import AuthService
 from backend.app.deployments.schemas import (
     DeployCreate,
     DeploymentOut,
@@ -95,6 +96,7 @@ def rollback_deployment(
         payload,
         actor_id=user.id,
         actor_name=user.username,
+        actor_permissions=AuthService(service.db).permissions_for(user),
         idempotency_key=idempotency_key or "",
     )
     response.headers["Location"] = f"/api/v1/deployments/{row.id}"
@@ -136,6 +138,7 @@ def deploy_release(
         payload,
         actor_id=user.id,
         actor_name=user.username,
+        actor_permissions=AuthService(service.db).permissions_for(user),
         idempotency_key=idempotency_key or "",
     )
     response.headers["Location"] = f"/api/v1/deployments/{row.id}"

@@ -45,6 +45,7 @@ from shared.task_protocol import (
 )
 from shared.task_protocol.models import ApiIdempotency
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.audit.service import RESULT_SUCCESS, write_audit
@@ -122,6 +123,64 @@ class TaskService:
         if run is None:
             raise NotFound(f"run {run_id} not found")
         return run
+
+    def _lock_task(self, task_id: int) -> Task:
+        """Re-read the task under a row lock (fresh, not identity-map).
+
+        Cancel/retry/resolve are read-modify-write; without the lock two
+        concurrent calls (or a worker fold) interleave and the later
+        commit overwrites the earlier verdict. Lock order everywhere:
+        task -> runs (by id) -> deployments.
+        """
+        task = self.session.execute(
+            select(Task)
+            .where(Task.id == task_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if task is None:
+            self.session.rollback()
+            raise NotFound(f"task {task_id} not found")
+        return task
+
+    def _lock_runs(self, task_id: int) -> list[TaskRun]:
+        return list(
+            self.session.execute(
+                select(TaskRun)
+                .where(TaskRun.task_id == task_id)
+                .order_by(TaskRun.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalars()
+        )
+
+    def _idempotency_collision(
+        self, key: str | None, request_hash: str, exc: IntegrityError
+    ) -> tuple[Task, bool]:
+        """A concurrent submit with the same key won; replay it, not 500."""
+        self.session.rollback()
+        if not key:
+            raise exc
+        existing = self.session.execute(
+            select(ApiIdempotency).where(
+                ApiIdempotency.scope == IDEMPOTENCY_SCOPE,
+                ApiIdempotency.idempotency_key == key,
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            raise Conflict(
+                "a concurrent submission collided; retry the request",
+                code="idempotency_collision",
+            ) from exc
+        if existing.request_hash and request_hash and existing.request_hash != request_hash:
+            raise Conflict(
+                "this Idempotency-Key was already used with a different request body",
+                code="idempotency_key_reuse",
+            ) from exc
+        body = existing.response_body or {}
+        if body.get("id") is None:
+            raise Conflict("idempotent replay is missing the original task") from exc
+        return self.get(int(body["id"])), False
 
     def list_all(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0
@@ -284,7 +343,10 @@ class TaskService:
             queued_at=now,
         )
         self.session.add(task)
-        self.session.flush()
+        try:
+            self.session.flush()
+        except IntegrityError as exc:
+            return self._idempotency_collision(key, request_hash, exc)
 
         # Freeze the target set. Later group membership changes must not
         # retarget a task that is already queued.
@@ -326,7 +388,10 @@ class TaskService:
                 )
             )
 
-        self.session.commit()
+        try:
+            self.session.commit()
+        except IntegrityError as exc:
+            return self._idempotency_collision(key, request_hash, exc)
 
         write_audit(
             "task.create",
@@ -352,7 +417,11 @@ class TaskService:
     def _deployments_for(self, task_id: int) -> list[Deployment]:
         return list(
             self.session.execute(
-                select(Deployment).where(Deployment.task_id == task_id)
+                select(Deployment)
+                .where(Deployment.task_id == task_id)
+                .order_by(Deployment.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
             ).scalars()
         )
 
@@ -412,13 +481,15 @@ class TaskService:
         ``confirm`` must be True. The backend enforces this — hiding the button
         in the UI would not be a control.
         """
-        task = self.get(task_id)
         if not confirm:
             raise ValidationError(
                 "cancel requires explicit confirmation; set confirm=true"
             )
+        task = self._lock_task(task_id)
+        runs = self._lock_runs(task_id)
 
         if task.status in {TASK_SUCCESS, TASK_FAILED, TASK_CANCELLED, TASK_PARTIAL_SUCCESS}:
+            self.session.rollback()
             raise Conflict(
                 f"task {task_id} is already finished ({task.status})",
                 code="task_already_finished",
@@ -433,7 +504,7 @@ class TaskService:
         # Mark runs that have not started so the worker skips them entirely.
         # Runs already in flight get the CANCELLING flag and stop at the next
         # step boundary with remote evidence.
-        for run in self.runs_for(task_id):
+        for run in runs:
             if run.status == RUN_WAITING:
                 _guard(ensure_run_transition, run.status, RUN_CANCELLED)
                 run.status = RUN_CANCELLED
@@ -499,7 +570,8 @@ class TaskService:
         blanket-retrying them is exactly the failure mode that corrupts a
         database mid-initialisation.
         """
-        task = self.get(task_id)
+        task = self._lock_task(task_id)
+        runs = self._lock_runs(task_id)
         # SUCCESS is a hard terminal: to do the work again, submit a new task.
         # Retrying a success would blur "this landed" into "we meant to do it".
         if task.status not in {
@@ -507,18 +579,21 @@ class TaskService:
             TASK_PARTIAL_SUCCESS,
             TASK_CANCELLED,
         }:
+            status = task.status
+            self.session.rollback()
             raise Conflict(
-                f"task {task_id} is {task.status}; only failed, partially "
+                f"task {task_id} is {status}; only failed, partially "
                 "successful, or cancelled tasks can be retried",
                 code="task_not_finished",
             )
 
         wanted = set(run_ids or [])
         candidates = []
-        for run in self.runs_for(task_id):
+        for run in runs:
             if wanted and run.id not in wanted:
                 continue
             if run.status == RUN_UNKNOWN:
+                self.session.rollback()
                 raise Conflict(
                     f"run {run.id} is UNKNOWN; it needs a human verdict via "
                     "POST /task-runs/{id}/resolve before it can be retried",
@@ -528,6 +603,7 @@ class TaskService:
                 if wanted:
                     # Explicitly naming a succeeded run must not re-run
                     # it: SUCCESS is a hard terminal, submit a new task.
+                    self.session.rollback()
                     raise Conflict(
                         f"run {run.id} already succeeded; a successful run "
                         "cannot be retried",
@@ -537,6 +613,7 @@ class TaskService:
             candidates.append(run)
 
         if not candidates:
+            self.session.rollback()
             raise Conflict("nothing to retry", code="nothing_to_retry")
 
         now = utcnow()
@@ -569,7 +646,18 @@ class TaskService:
                 payload_json={"task_id": task.id, "kind": task.kind, "retry": True},
             )
         )
-        self.session.commit()
+        try:
+            self.session.commit()
+        except IntegrityError as exc:
+            # Re-opening the deployment record collided with the
+            # active-environment mutex: another deployment is live on
+            # that environment now, so this retry must wait.
+            self.session.rollback()
+            raise Conflict(
+                "another deployment is active on this environment; "
+                "wait for it to finish before retrying",
+                code="environment_busy",
+            ) from exc
 
         write_audit(
             "task.retry",
@@ -608,14 +696,25 @@ class TaskService:
         There is no fourth option, and nothing else in the codebase may move a
         run out of ``UNKNOWN``.
         """
-        run = self.require_run(run_id)
-        if run.status != RUN_UNKNOWN:
-            raise Conflict(
-                f"run {run_id} is {run.status}, not UNKNOWN; nothing to resolve",
-                code="run_not_unknown",
-            )
         if verdict not in {"success", "failure", "retry"}:
             raise ValidationError(f"unknown verdict {verdict!r}")
+        # Lock order task -> runs, same as cancel/retry/recompute.
+        peek = self.require_run(run_id)
+        task_id = peek.task_id
+        self.session.rollback()
+        task = self._lock_task(task_id)
+        runs = self._lock_runs(task_id)
+        run = next((r for r in runs if r.id == run_id), None)
+        if run is None:  # pragma: no cover - peek just found it
+            self.session.rollback()
+            raise NotFound(f"run {run_id} not found")
+        if run.status != RUN_UNKNOWN:
+            status = run.status
+            self.session.rollback()
+            raise Conflict(
+                f"run {run_id} is {status}, not UNKNOWN; nothing to resolve",
+                code="run_not_unknown",
+            )
 
         note = f"resolved as {verdict} by {actor_name}: {redact_text(reason)}"
         now = utcnow()
@@ -647,7 +746,6 @@ class TaskService:
             # may sit in CANCELLING/FAILED/etc.; this is the human
             # re-open path, so the status is set directly rather than
             # routed through the automatic transition table.
-            task = self.get(run.task_id)
             task.status = TASK_QUEUED
             task.finished_at = None
             task.queued_at = now
@@ -667,7 +765,15 @@ class TaskService:
         run.recovery_note = note[:8000]
         run.lease_owner = ""
         run.lease_expires_at = None
-        self.session.commit()
+        try:
+            self.session.commit()
+        except IntegrityError as exc:
+            self.session.rollback()
+            raise Conflict(
+                "another deployment is active on this environment; "
+                "wait for it to finish before resolving as retry",
+                code="environment_busy",
+            ) from exc
 
         write_audit(
             "task.resolve",
