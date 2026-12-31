@@ -269,12 +269,14 @@ class TestEnvironments:
             )
             assert resp.status_code == 422, f"{ref} -> {resp.status_code}"
 
+        # A well-formed ref still has to resolve to an active env_file
+        # bundle — cred:7 naming nothing (or an SSH key) is refused.
         resp = client.post(
             f"/api/v1/applications/{app['id']}/environments",
             headers=admin_headers,
             json=_env_body(config_ref="cred:7"),
         )
-        assert resp.status_code == 201, resp.text
+        assert resp.status_code == 422, resp.text
 
     def test_health_url_is_ssrf_checked(
         self, client: TestClient, admin_headers: dict[str, str]

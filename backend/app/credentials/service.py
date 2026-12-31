@@ -13,6 +13,8 @@ files.
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from dataclasses import dataclass
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -23,6 +25,8 @@ from backend.app.core.errors import NotFound, ValidationError
 from backend.app.core.logging import get_logger
 from backend.app.core.settings import Settings, get_settings
 from backend.app.credentials.models import (
+    CONFIG_REF_KINDS,
+    CRED_ENV_FILE,
     CREDENTIAL_ACTIVE,
     CREDENTIAL_KINDS,
     Credential,
@@ -82,6 +86,27 @@ def public_fingerprint(value: str) -> str:
     return f"SHA256:{digest[:32]}"
 
 
+def _validate_bundle_payload(kind: str, secret: str) -> None:
+    """An ``env_file`` bundle must be a JSON object of string entries.
+
+    Checked at write time so a malformed bundle fails where the operator
+    can fix it, not at deploy time on the worker. The payload itself is
+    never echoed in the error.
+    """
+    if kind != CRED_ENV_FILE:
+        return
+    try:
+        decoded = json.loads(secret)
+    except ValueError as exc:
+        raise ValidationError(
+            'env_file credential secret must be a JSON object, e.g. {"KEY": "value"}'
+        ) from exc
+    if not isinstance(decoded, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in decoded.items()
+    ):
+        raise ValidationError("env_file credential secret must map strings to strings")
+
+
 class CredentialService:
     """Read/write credentials against a session."""
 
@@ -104,6 +129,37 @@ class CredentialService:
         row = self.get(credential_id)
         if row is None:
             raise NotFound(f"credential {credential_id} not found")
+        return row
+
+    def require_config_ref(self, config_ref: str) -> Credential | None:
+        """Validate a caller-supplied ``config_ref``; ``""`` means none.
+
+        A ``config_ref`` is a bearer reference to a secret bundle: whoever
+        names it gets its contents delivered to a host. It must therefore
+        resolve to an *active* credential of a bundle kind
+        (:data:`CONFIG_REF_KINDS`) — an SSH key, a retired bundle, or an
+        enumerated ``cred:<id>`` that does not exist are all refused with
+        the same message, so the endpoint is not an existence/kind oracle
+        for probing credential ids.
+        """
+        ref = (config_ref or "").strip()
+        if not ref:
+            return None
+        from sqlalchemy import select
+
+        row = None
+        if re.fullmatch(r"cred:[1-9][0-9]{0,17}", ref):
+            row = self.session.scalar(
+                select(Credential).where(Credential.secret_ref == ref)
+            )
+        if (
+            row is None
+            or row.kind not in CONFIG_REF_KINDS
+            or row.status != CREDENTIAL_ACTIVE
+        ):
+            raise ValidationError(
+                "config_ref must reference an active env_file credential bundle"
+            )
         return row
 
     def list_all(self, *, include_retired: bool = False) -> list[Credential]:
@@ -147,6 +203,7 @@ class CredentialService:
             raise ValidationError(f"unknown credential kind: {kind!r}")
         if not secret:
             raise ValidationError("credential secret must not be empty")
+        _validate_bundle_payload(kind, secret)
         if self.get_by_name(name) is not None:
             raise ValidationError(f"credential name {name!r} is already taken")
 
@@ -176,6 +233,7 @@ class CredentialService:
         if not secret:
             raise ValidationError("credential secret must not be empty")
         row = self.require(credential_id)
+        _validate_bundle_payload(row.kind, secret)
         row.payload_encrypted = self._encrypt(secret)
         row.fingerprint = public_fingerprint(secret)
         row.used_at = None

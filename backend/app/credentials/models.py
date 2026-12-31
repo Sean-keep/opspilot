@@ -38,7 +38,16 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle guard
 CRED_SSH_KEY = "ssh_key"
 CRED_SSH_PASSWORD = "ssh_password"  # noqa: S105
 CRED_SUDO_PASSWORD = "sudo_password"  # noqa: S105
-CREDENTIAL_KINDS = (CRED_SSH_KEY, CRED_SSH_PASSWORD, CRED_SUDO_PASSWORD)
+#: A JSON object of config entries (``{"DB_PASS": "…"}``) referenced by an
+#: environment's or template apply's ``config_ref``. This is the *only*
+#: kind a ``config_ref`` may point at: without a dedicated kind, bundles
+#: had to be stored mislabelled as e.g. ``ssh_password`` and any
+#: ``cred:<id>`` a caller named was borrowed unchecked.
+CRED_ENV_FILE = "env_file"
+CREDENTIAL_KINDS = (CRED_SSH_KEY, CRED_SSH_PASSWORD, CRED_SUDO_PASSWORD, CRED_ENV_FILE)
+
+#: Kinds a ``config_ref`` is allowed to resolve to.
+CONFIG_REF_KINDS = frozenset({CRED_ENV_FILE})
 
 CREDENTIAL_ACTIVE = "active"
 CREDENTIAL_RETIRED = "retired"

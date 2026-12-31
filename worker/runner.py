@@ -1290,13 +1290,22 @@ class Runner:
             return {}
         cred_row = self.session.execute(
             text(
-                "SELECT payload_encrypted, status FROM ops_credentials "
+                "SELECT payload_encrypted, status, kind FROM ops_credentials "
                 "WHERE secret_ref = :ref"
             ),
             {"ref": ref},
         ).mappings().first()
         if cred_row is not None and cred_row["status"] != "active":
             raise RunBlocked(f"config_ref {ref!r} points at a retired credential")
+        # Defence in depth behind the API's require_config_ref: a
+        # hand-built or replayed old task must not borrow an SSH key or
+        # password credential as a config bundle. Only env_file bundles
+        # (mirrors backend CONFIG_REF_KINDS) may resolve here.
+        if cred_row is not None and cred_row["kind"] != "env_file":
+            raise RunBlocked(
+                f"config_ref {ref!r} points at a {cred_row['kind']!r} credential, "
+                "not an env_file bundle; refusing to use it as config"
+            )
         payload = str(cred_row["payload_encrypted"]) if cred_row else None
         if not payload:
             raise RunBlocked(f"config_ref {ref!r} does not resolve to a stored secret")

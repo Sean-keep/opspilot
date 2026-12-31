@@ -34,6 +34,7 @@ from backend.app.catalog.schemas import (
 )
 from backend.app.catalog.service import CatalogService, InvalidTransition, TemplateConflict
 from backend.app.core.errors import Conflict, Forbidden, NotFound
+from backend.app.credentials.service import CredentialService
 from backend.app.orchestrator.schemas import TaskOut
 from backend.app.orchestrator.service import TaskService
 
@@ -268,6 +269,9 @@ def apply_version(
             "applying it needs 'middleware.install' as well as 'template.apply'"
         )
 
+    # config_ref is a bearer reference to a secret bundle: it must resolve
+    # to an active env_file credential, never an arbitrary cred:<id>.
+    CredentialService(service.db).require_config_ref(payload.config_ref)
     body = _map_conflict(
         lambda: service.build_apply_params(
             template.name,
