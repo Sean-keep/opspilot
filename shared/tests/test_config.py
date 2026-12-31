@@ -58,3 +58,35 @@ def test_one_bad_entry_refuses_the_whole_setting() -> None:
     """Never "the good ones apply and the bad one is quietly dropped"."""
     with pytest.raises(ValueError):
         Settings(allowed_write_prefixes="/opt/20kpay/, /")
+
+
+# ==========================================================================
+# Production fail-fast
+# ==========================================================================
+def test_production_without_secrets_refuses_to_start() -> None:
+    with pytest.raises(ValueError, match="production configuration incomplete"):
+        Settings(env="production", secret_key="", db_password="", master_key="")
+
+
+def test_production_with_short_secret_key_refuses_to_start() -> None:
+    with pytest.raises(ValueError, match="OPSPILOT_SECRET_KEY"):
+        Settings(
+            env="production",
+            secret_key="short",
+            db_password="db-pass",
+            master_key="x" * 44,
+        )
+
+
+def test_production_with_complete_secrets_starts() -> None:
+    settings = Settings(
+        env="production",
+        secret_key="s" * 48,
+        db_password="db-pass",
+        master_key="x" * 44,
+    )
+    assert settings.env == "production"
+
+
+def test_dev_without_secrets_still_starts() -> None:
+    assert Settings(env="dev", secret_key="", db_password="", master_key="").env == "dev"
