@@ -48,6 +48,7 @@ from shared.ops_actions import (
     OpsActionRefused,
     execute_action,
     fetch_logs,
+    resolve_effective,
     validate_target,
 )
 from shared.ops_discovery import collect_ops_tasks
@@ -777,6 +778,12 @@ class Runner:
         )
         if refusal:
             return finish(status="denied", detail=refusal)
+        refusal = self._recheck_ops_snapshot(
+            run, source=source, raw_name=str(params.get("raw_name") or ""),
+            effective_source=effective_source, effective_name=effective_name,
+        )
+        if refusal:
+            return finish(status="denied", detail=refusal)
 
         server = self._load_server(run.server_id)
         if server is None:
@@ -883,6 +890,64 @@ class Runner:
             return str(exc)
         return ""
 
+    def _recheck_ops_snapshot(
+        self, run: TaskRun, *, source: str, raw_name: str,
+        effective_source: str, effective_name: str,
+    ) -> str:
+        """Target must still be in this server's latest fresh snapshot.
+
+        Params were resolved at queue time; by execution the service may
+        have been removed/repurposed, or the snapshot may have aged past
+        the limit while queued. Re-derive the effective target from the
+        *latest* snapshot detail and require it to match the params.
+        """
+        row = self.session.execute(
+            text(
+                """
+                SELECT id, collected_at, payload_json FROM ops_task_snapshots
+                 WHERE server_id = :server_id AND status != 'failed'
+                 ORDER BY collected_at DESC, id DESC LIMIT 1
+                """
+            ),
+            {"server_id": run.server_id},
+        ).mappings().first()
+        if row is None:
+            return "no discovery snapshot for this server; refresh collection first"
+        collected = row["collected_at"]
+        if isinstance(collected, str):
+            collected = dt.datetime.fromisoformat(collected)
+        if collected.tzinfo is None:
+            collected = collected.replace(tzinfo=dt.UTC)
+        age = (utcnow() - collected).total_seconds()
+        if age > self.settings.ops_snapshot_max_age_seconds:
+            return (
+                "discovery snapshot is stale "
+                f"({int(age // 3600)}h old); refresh collection before operating"
+            )
+        payload = row["payload_json"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        for item in (payload or {}).get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("source") == source and item.get("raw_name") == raw_name:
+                try:
+                    effective = resolve_effective(
+                        source, raw_name, dict(item.get("detail") or {})
+                    )
+                except OpsActionRefused as exc:
+                    return str(exc)
+                if (effective.source, effective.name) != (
+                    effective_source, effective_name
+                ):
+                    return (
+                        "target changed since queueing "
+                        f"({effective_source}/{effective_name} -> "
+                        f"{effective.source}/{effective.name}); recollect and retry"
+                    )
+                return ""
+        return "target no longer in the latest discovery snapshot; recollect and retry"
+
     def _store_ops_result(
         self,
         run: TaskRun,
@@ -899,6 +964,18 @@ class Runner:
         actor_name: str,
     ) -> None:
         now = utcnow().replace(tzinfo=None)
+        # Cap at the shared 256KB log limit in bytes (MEDIUMTEXT holds it;
+        # never let an oversized output fail the insert after the action ran).
+        encoded = output.encode("utf-8", "replace")
+        if len(encoded) > 256 * 1024:
+            output = encoded[: 256 * 1024].decode("utf-8", "ignore")
+            truncated = True
+        # Upsert by task: a retry re-executes the job, so replace the prior
+        # outcome instead of colliding with it.
+        self.session.execute(
+            text("DELETE FROM ops_action_results WHERE task_id = :task_id"),
+            {"task_id": run.task_id},
+        )
         self.session.execute(
             text(
                 """
@@ -1027,7 +1104,9 @@ class Runner:
         )
 
         with self._session_to(server) as (ctx, port):
-            outcome = self._run_plan_steps(run, plan.steps, ctx, port)
+            # Defer cancel terminalisation: cancelling after switch_current
+            # must restore first, which a CANCELLED run cannot do.
+            outcome = self._run_plan_steps(run, plan.steps, ctx, port, defer_cancel=True)
 
             if outcome is None:
                 self._deployment_finished(deployment_id, "SUCCEEDED", run_id=run.id)
@@ -1035,11 +1114,63 @@ class Runner:
                 return self._succeed(run, self._last_step(run))
 
             if outcome.cancelled:
-                # ``_finish_cancel`` already parked the run; only the record left.
-                self._deployment_finished(
-                    deployment_id, "CANCELLED", outcome.detail, run_id=run.id
+                cancelled_index = next(
+                    (i for i, s in enumerate(plan.steps)
+                     if s.key == outcome.failed_step_key), -1
                 )
-                return outcome
+                # Cancel was honoured *before* the named step ran, so the
+                # link flipped only if that step is past switch_current.
+                if cancelled_index <= plan.switch_index:
+                    self._deployment_finished(
+                        deployment_id, "CANCELLED",
+                        "cancelled before switch_current; live release untouched",
+                        run_id=run.id,
+                    )
+                    return self._finish_cancel(
+                        run, step=None, signal_sent=False, remote_exit=None
+                    )
+                restore = build_restore_plan(inputs, plan)
+                if not restore:
+                    detail = (
+                        "cancelled after switch_current and there is no previous "
+                        "release to restore; host is on the new release"
+                    )
+                    self.log(run.id, detail, level="error")
+                    self._deployment_finished(
+                        deployment_id, "FAILED", detail, run_id=run.id
+                    )
+                    return self._finish_cancel(
+                        run, step=None, signal_sent=False, remote_exit=None
+                    )
+                self.log(
+                    run.id,
+                    f"cancelled after switch_current; restoring "
+                    f"{plan.restore_release_id} before honouring the cancel",
+                    level="warning",
+                )
+                # Restore ignores the cancel flag: stopping half-restored
+                # is exactly the dishonest terminal state this fixes.
+                restore_outcome = self._run_plan_steps(
+                    run, restore, ctx, port, ignore_cancel=True
+                )
+                if restore_outcome is not None:
+                    detail = (
+                        f"cancelled after switch_current; restore did not "
+                        f"complete: {restore_outcome.detail}"
+                    )
+                    self._deployment_finished(
+                        deployment_id, "FAILED", detail, run_id=run.id
+                    )
+                else:
+                    self._deployment_finished(
+                        deployment_id, "ROLLED_BACK",
+                        f"cancelled after switch_current; restored "
+                        f"{plan.restore_release_id}",
+                        run_id=run.id,
+                    )
+                return self._finish_cancel(
+                    run, step=None, signal_sent=False, remote_exit=None
+                )
 
             # A step failed. Was it past the point of no return?
             failed_key = outcome.failed_step_key
@@ -1075,8 +1206,10 @@ class Runner:
                 f"restoring release {plan.restore_release_id} after {failed_key} failed",
                 level="warning",
             )
-            restore_outcome = self._run_plan_steps(run, restore, ctx, port)
-            if restore_outcome is not None and not restore_outcome.cancelled:
+            restore_outcome = self._run_plan_steps(
+                run, restore, ctx, port, ignore_cancel=True
+            )
+            if restore_outcome is not None:
                 self.log(
                     run.id,
                     f"restore failed too: {restore_outcome.detail}",
@@ -1166,6 +1299,9 @@ class Runner:
         steps: Sequence[PlanStep],
         ctx: ExecContext,
         port: Any,
+        *,
+        defer_cancel: bool = False,
+        ignore_cancel: bool = False,
     ) -> RunOutcome | None:
         """Run *steps* in order. ``None`` means every one of them succeeded.
 
@@ -1177,7 +1313,13 @@ class Runner:
         execution collides with the step rows this one already wrote.
         """
         for item in steps:
-            if self._cancel_requested(run.id):
+            if not ignore_cancel and self._cancel_requested(run.id):
+                if defer_cancel:
+                    # Caller still has undo work; do not terminalise yet.
+                    return RunOutcome(
+                        RUN_CANCELLED, "cancelled", cancelled=True,
+                        failed_step_key=item.key,
+                    )
                 return self._cancel_before_work(run)
 
             if not self._heartbeat(run):
@@ -1193,7 +1335,17 @@ class Runner:
                 params=item.params,
             )
 
-            if self._cancel_requested(run.id):
+            if not ignore_cancel and self._cancel_requested(run.id):
+                if defer_cancel:
+                    self._record_cancel_evidence(
+                        step, requested_at=run.finished_at,
+                        signal_sent=False, remote_exit=None,
+                    )
+                    self._close_step(step, "CANCELLED")
+                    return RunOutcome(
+                        RUN_CANCELLED, "cancelled", cancelled=True,
+                        failed_step_key=item.key,
+                    )
                 return self._cancel_during_step(
                     run, step, signal_sent=False, remote_exit=None
                 )

@@ -38,6 +38,7 @@ from backend.app.catalog.models import (
     TEMPLATE_DEPRECATED,
     TEMPLATE_DRAFT,
     TEMPLATE_PUBLISHED,
+    TEMPLATE_TESTED,
     TEMPLATE_VALIDATED,
     Template,
     TemplateVersion,
@@ -141,6 +142,28 @@ class CatalogService:
             imported.append(self.upsert_loaded(loaded, category=category))
         self.db.flush()
         return imported
+
+    def import_all(self, root: Path | str) -> dict[str, object]:
+        """Import every category under *root* (templates/<category>/<name>).
+
+        Production caller is bootstrap: without it the shipped templates
+        never reached the catalog and the lifecycle was unreachable.
+        A frozen version whose file changed is reported, not fatal —
+        bootstrap must still seed roles/admin on upgrade.
+        """
+        base = Path(root)
+        if not base.is_dir():
+            return {"imported": 0, "errors": []}
+        errors: list[str] = []
+        imported_count = 0
+        for category_dir in sorted(p for p in base.iterdir() if p.is_dir()):
+            try:
+                imported = self.import_tree(category_dir, category=category_dir.name)
+                imported_count += len(imported)
+            except Exception as exc:  # frozen-body conflict / bad YAML on disk
+                self.db.rollback()
+                errors.append(f"{category_dir.name}: {exc}")
+        return {"imported": imported_count, "errors": errors}
 
     def upsert_loaded(self, loaded: LoadedTemplate, *, category: str) -> Template:
         """Create or update one template from a loaded, already-validated body."""
@@ -349,8 +372,35 @@ class CatalogService:
         self.db.flush()
         return row
 
+    def mark_tested(
+        self, template_name: str, version: str, *, notes: str = ""
+    ) -> TemplateVersion:
+        """VALIDATED -> TESTED, re-running validation first.
+
+        TESTED is the operator's claim the template's own tests passed;
+        the checks that *can* run here (structure/binding/dry-render)
+        must still pass at claim time, so a body that no longer validates
+        cannot be waved through to publish.
+        """
+        row = self.get_version(template_name, version)
+        if row is None:
+            raise NotFound(f"no template {template_name!r} version {version!r}")
+        if row.status != TEMPLATE_VALIDATED:
+            raise InvalidTransition(
+                f"{template_name} {version} is {row.status}; only VALIDATED "
+                "may move to TESTED (validate first)"
+            )
+        result = self.validate_version(template_name, version)
+        if not result["ok"]:
+            errors = result["errors"]
+            detail = "; ".join(str(e) for e in errors) if isinstance(errors, list) else ""
+            raise TemplateConflict(
+                f"{template_name} {version} failed validation: {detail}"
+            )
+        return self.transition(template_name, version, TEMPLATE_TESTED, notes=notes)
+
     def publish(self, template_name: str, version: str, *, notes: str = "") -> TemplateVersion:
-        """Move a version to PUBLISHED. The body must already be VALIDATED."""
+        """Move a version to PUBLISHED. The body must already be TESTED."""
         row = self.get_version(template_name, version)
         if row is None:
             raise NotFound(f"no template {template_name!r} version {version!r}")

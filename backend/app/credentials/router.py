@@ -15,8 +15,15 @@ from backend.app.api.routing import AppRouter
 from backend.app.audit.service import RESULT_SUCCESS, write_audit
 from backend.app.auth.deps import DbSession, require_permission
 from backend.app.auth.models import User
+from backend.app.auth.service import AuthService
 from backend.app.credentials.models import Credential
-from backend.app.credentials.schemas import CredentialCreate, CredentialOut, CredentialRotate
+from backend.app.credentials.schemas import (
+    ConfigRefGrant,
+    CredentialCreate,
+    CredentialOut,
+    CredentialReclassify,
+    CredentialRotate,
+)
 from backend.app.credentials.service import CredentialService
 
 router = AppRouter(prefix="/credentials", tags=["credentials"])
@@ -46,6 +53,8 @@ def _out(row: Credential) -> CredentialOut:
         fingerprint=row.fingerprint,
         meta=row.meta_json,
         used_at=row.used_at,
+        owner_user_id=row.owner_user_id,
+        config_ref_user_ids=[int(u) for u in (row.config_ref_user_ids or [])],
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -87,6 +96,7 @@ def create_credential(
         secret=payload.secret,
         description=payload.description,
         meta=payload.meta,
+        owner_user_id=user.id,
     )
     write_audit(
         "credential.create",
@@ -108,7 +118,10 @@ def rotate_credential(
     service: ServiceDep,
 ) -> CredentialOut:
     """Replace the payload, keeping ``secret_ref`` stable."""
-    service.require(credential_id)
+    service.require_bundle_manager(
+        credential_id, actor_id=user.id,
+        actor_permissions=AuthService(service.session).permissions_for(user),
+    )
     row = service.rotate(credential_id, secret=payload.secret, actor_id=user.id)
     return _out(row)
 
@@ -120,7 +133,55 @@ def retire_credential(
     service: ServiceDep,
 ) -> CredentialOut:
     """Soft-delete. The row stays so audit history and old tasks resolve."""
-    service.require(credential_id)
+    service.require_bundle_manager(
+        credential_id, actor_id=user.id,
+        actor_permissions=AuthService(service.session).permissions_for(user),
+    )
     row = service.retire(credential_id, actor_id=user.id)
     return _out(row)
 
+
+
+@router.post("/{credential_id}/reclassify", response_model=CredentialOut)
+def reclassify_credential(
+    credential_id: int,
+    payload: CredentialReclassify,
+    user: CanUpdateCredential,
+    service: ServiceDep,
+) -> CredentialOut:
+    """Fix a mislabelled bundle's kind (e.g. old ssh_password -> env_file)."""
+    row = service.reclassify(
+        credential_id, kind=payload.kind, actor_id=user.id,
+        actor_permissions=AuthService(service.session).permissions_for(user),
+    )
+    return _out(row)
+
+
+@router.post("/{credential_id}/config-ref-grants", response_model=CredentialOut)
+def grant_config_ref(
+    credential_id: int,
+    payload: ConfigRefGrant,
+    user: CanUpdateCredential,
+    service: ServiceDep,
+) -> CredentialOut:
+    """Grant one user the right to borrow this env_file bundle."""
+    row = service.grant_config_ref(
+        credential_id, user_id=payload.user_id, actor_id=user.id,
+        actor_permissions=AuthService(service.session).permissions_for(user),
+    )
+    return _out(row)
+
+
+@router.post("/{credential_id}/config-ref-grants/revoke", response_model=CredentialOut)
+def revoke_config_ref(
+    credential_id: int,
+    payload: ConfigRefGrant,
+    user: CanUpdateCredential,
+    service: ServiceDep,
+) -> CredentialOut:
+    row = service.grant_config_ref(
+        credential_id, user_id=payload.user_id, actor_id=user.id,
+        actor_permissions=AuthService(service.session).permissions_for(user),
+        revoke=True,
+    )
+    return _out(row)

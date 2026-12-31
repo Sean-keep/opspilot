@@ -27,7 +27,9 @@ from shared.actions.render import (
 )
 
 __all__ = [
+    "ALLOWED_SHELLS",
     "NonEmpty",
+    "OptionalPythonPackage",
     "OptionalReadPath",
     "OptionalUserName",
     "OptionalVersion",
@@ -35,6 +37,7 @@ __all__ = [
     "ReadPath",
     "RemotePath",
     "ServiceName",
+    "ShellPath",
     "UserName",
     "Version",
     "positive_int",
@@ -43,7 +46,7 @@ __all__ = [
 
 
 def _username(value: str) -> str:
-    if not USERNAME_RE.match(value):
+    if not USERNAME_RE.fullmatch(value):
         raise ValueError(f"invalid username {value!r}")
     return value
 
@@ -56,7 +59,7 @@ def _username_or_empty(value: str) -> str:
 
 
 def _version(value: str) -> str:
-    if not VERSION_RE.match(value):
+    if not VERSION_RE.fullmatch(value):
         raise ValueError(f"invalid version {value!r}")
     return value
 
@@ -69,20 +72,20 @@ def _version_or_empty(value: str) -> str:
 
 
 def _service_name(value: str) -> str:
-    if not SERVICE_NAME_RE.match(value):
+    if not SERVICE_NAME_RE.fullmatch(value):
         raise ValueError(f"invalid service name {value!r}")
     return value
 
 
 def _package(value: str) -> str:
-    if not PACKAGE_RE.match(value):
+    if not PACKAGE_RE.fullmatch(value):
         raise ValueError(f"invalid package name {value!r}")
     return value
 
 
 def _packages(value: list[str]) -> list[str]:
     for item in value:
-        if not PACKAGE_RE.match(item):
+        if not PACKAGE_RE.fullmatch(item):
             raise ValueError(f"invalid package name {item!r}")
     return value
 
@@ -92,6 +95,42 @@ def _port(value: int) -> int:
         raise ValueError(f"port out of range: {value}")
     return value
 
+
+#: Login/nologin shells a system user may be created with. Anything else
+#: (a writable script, a setuid helper) as a shell is a persistence primitive.
+ALLOWED_SHELLS = frozenset({
+    "/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false",
+    "/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash",
+    "/bin/dash", "/usr/bin/dash", "/bin/zsh", "/usr/bin/zsh",
+})
+
+
+def _shell(value: str) -> str:
+    if value not in ALLOWED_SHELLS:
+        raise ValueError(
+            f"shell {value!r} is not on the allowlist {sorted(ALLOWED_SHELLS)}"
+        )
+    return value
+
+
+ShellPath = Annotated[str, AfterValidator(_shell)]
+
+
+def _python_package(value: str) -> str:
+    """Empty (derive) or a python* apt package name, fully matched.
+
+    This string reaches ``sudo apt-get install``; a general package name
+    would let a template install anything, and a partial regex match let
+    trailing junk ride along.
+    """
+    if value == "":
+        return value
+    if not PACKAGE_RE.fullmatch(value) or not value.startswith("python"):
+        raise ValueError(f"invalid python package name {value!r}")
+    return value
+
+
+OptionalPythonPackage = Annotated[str, AfterValidator(_python_package)]
 
 UserName = Annotated[str, AfterValidator(_username)]
 #: For optional fields such as ``owner``: a real username, or ``""`` meaning unset.

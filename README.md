@@ -627,8 +627,10 @@ S3 新增测试的分工：
   一律叫 `test_validate.py`。原因是模板名是 kebab-case（`nginx-site`），永远不可能组成
   Python 包路径，pytest 收集五个同名 `test_validate.py` 会撞模块名。文件名带模板名后，
   失败输出里一眼能看出是哪个模板。
-- `TESTED` 状态目前靠服务层 `transition(...)` 置位，HTTP 只暴露 `publish` / `deprecate`。
-  「跑过模板自带测试」在 V1 是操作员的判断，不是 CI 回写。
+- 模板链路：`scripts/bootstrap.py` 把 `templates/` 导入目录（DRAFT）→
+  `POST /templates/{id}/versions/{v}/validate`（→VALIDATED）→
+  `POST .../mark-tested`（复跑校验后 →TESTED）→ `POST .../publish`。
+  「跑过模板自带测试」仍是操作员的判断，不是 CI 回写。
 - 模板里的 `secret_ref` 语法已在协议文档里定义，但 V1 的 5 个示例模板都没用到它 ——
   真正接凭据解析在 S4 的发布链路里。
 

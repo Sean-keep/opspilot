@@ -35,6 +35,7 @@ from backend.app.auth.service import (  # noqa: E402
     bootstrap_permissions,
     bootstrap_roles,
 )
+from backend.app.catalog.service import CatalogService  # noqa: E402
 from backend.app.core.logging import configure_logging, get_logger  # noqa: E402
 from backend.app.core.settings import get_settings  # noqa: E402
 from backend.app.db.session import session_scope  # noqa: E402
@@ -109,7 +110,13 @@ def main() -> int:
 
     with session_scope(settings) as session:
         summary = seed(session)
+        session.commit()  # template import errors must not roll back seeding
         log.info("bootstrap.seeded", **summary)
+        # Ship the bundled templates into the catalog (DRAFT; operator
+        # validates -> mark-tested -> publishes). Idempotent: frozen
+        # versions are left alone, conflicts are logged not fatal.
+        templates = CatalogService(session).import_all(REPO_ROOT / "templates")
+        log.info("bootstrap.templates", **templates)
 
         created: User | None = None
         if not args.skip_admin:

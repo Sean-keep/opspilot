@@ -57,7 +57,7 @@ const ACTION_LABELS: Record<OpsAction, string> = {
 }
 const ACTION_ORDER: OpsAction[] = ['restart', 'stop', 'disable', 'enable']
 const pendingAction = ref<{ item: OpsTaskOut; action: OpsAction } | null>(null)
-const busyKey = ref<string | null>(null)
+const busyKeys = ref<Record<string, boolean>>({})
 const logsItem = ref<OpsTaskOut | null>(null)
 const logsResult = ref<OpsResultOut | null>(null)
 const logsLoading = ref(false)
@@ -65,7 +65,8 @@ const logsError = ref('')
 const logsLines = ref(200)
 const logsOffset = ref(0)
 const logsStream = ref<'stdout' | 'stderr'>('stdout')
-let actionGeneration = 0
+const actionGenerations = new Map<string, number>()
+let loadGeneration = 0
 let logsGeneration = 0
 const editingKey = ref<string | null>(null)
 const editName = ref('')
@@ -193,19 +194,31 @@ async function loadTasks(): Promise<void> {
     data.value = null
     return
   }
+  // Generation guard: a slow earlier response must not overwrite a newer
+  // server/filter/search result (or clear its loading state).
+  const generation = ++loadGeneration
+  const requestedServer = serverId.value
   loading.value = true
   try {
-    data.value = await listOpsTasks({
-      serverId: serverId.value,
+    const result = await listOpsTasks({
+      serverId: requestedServer,
       source: activeSource.value === 'all' ? undefined : activeSource.value,
       status: statusFilter.value || undefined,
       q: search.value.trim() || undefined,
     })
+    if (generation !== loadGeneration) {
+      return
+    }
+    data.value = result
     loadError.value = null
   } catch (cause) {
-    loadError.value = cause
+    if (generation === loadGeneration) {
+      loadError.value = cause
+    }
   } finally {
-    loading.value = false
+    if (generation === loadGeneration) {
+      loading.value = false
+    }
   }
 }
 
@@ -409,21 +422,39 @@ async function confirmAction(): Promise<void> {
   const key = itemKey(item)
   const label = ACTION_LABELS[action]
   pendingAction.value = null
-  busyKey.value = key
+  busyKeys.value = { ...busyKeys.value, [key]: true }
   message.value = null
-  const generation = ++actionGeneration
+  // Per-row generation: operating row B must not invalidate row A's poll.
+  const generation = (actionGenerations.get(key) ?? 0) + 1
+  actionGenerations.set(key, generation)
+  const current = () => actionGenerations.get(key) ?? 0
+  let accepted: Awaited<ReturnType<typeof operateOpsTask>>
   try {
-    const accepted = await operateOpsTask({
+    accepted = await operateOpsTask({
       server_id: serverId.value,
       ops_task_id: item.ops_task_id,
       action,
       confirm: true,
     })
+  } catch (cause) {
+    if (generation === current()) {
+      message.value = { kind: 'bad', text: `${label}「${item.name}」提交失败：${messageOf(cause)}` }
+      rowError.value = { ...rowError.value, [key]: `${label}失败：${messageOf(cause)}` }
+      busyKeys.value = { ...busyKeys.value, [key]: false }
+    }
+    return
+  }
+  // Submitted. A polling failure from here is NOT a submission failure —
+  // saying so invites a duplicate operation on a job already queued.
+  try {
     message.value = {
       kind: 'ok',
       text: `${label}「${item.name}」已排队（任务 #${accepted.task_id}），等待 Worker 执行…`,
     }
-    const result = await pollResult(accepted.task_id, generation, () => actionGeneration)
+    const result = await pollResult(accepted.task_id, generation, current)
+    if (generation !== current()) {
+      return
+    }
     if (result === null) {
       message.value = {
         kind: 'bad',
@@ -434,8 +465,6 @@ async function confirmAction(): Promise<void> {
     if (result.status === 'success') {
       const detail = result.detail || `已${label}「${item.name}」`
       message.value = { kind: 'ok', text: detail }
-      // Re-collect so the list shows the verified new state, not the
-      // pre-action snapshot; keep the success detail in front.
       if (canRefresh.value) {
         void refresh(`${detail}。`)
       } else {
@@ -449,10 +478,16 @@ async function confirmAction(): Promise<void> {
       rowError.value = { ...rowError.value, [key]: `${label}失败：${result.detail}` }
     }
   } catch (cause) {
-    message.value = { kind: 'bad', text: `${label}「${item.name}」提交失败：${messageOf(cause)}` }
-    rowError.value = { ...rowError.value, [key]: `${label}失败：${messageOf(cause)}` }
+    if (generation === current()) {
+      message.value = {
+        kind: 'bad',
+        text: `${label}「${item.name}」已排队（任务 #${accepted.task_id}），但查询结果失败：${messageOf(cause)}。不要重复提交，可到任务中心查看`,
+      }
+    }
   } finally {
-    busyKey.value = null
+    if (generation === current()) {
+      busyKeys.value = { ...busyKeys.value, [key]: false }
+    }
   }
 }
 
@@ -479,14 +514,23 @@ async function loadLogs(): Promise<void> {
   logsLoading.value = true
   logsError.value = ''
   const generation = ++logsGeneration
+  let accepted: Awaited<ReturnType<typeof requestOpsLogs>>
   try {
-    const accepted = await requestOpsLogs({
+    accepted = await requestOpsLogs({
       server_id: serverId.value,
       ops_task_id: item.ops_task_id,
       lines: logsLines.value,
       offset: logsOffset.value,
       stream: logsStream.value,
     })
+  } catch (cause) {
+    if (generation === logsGeneration) {
+      logsError.value = `读取日志提交失败：${messageOf(cause)}`
+      logsLoading.value = false
+    }
+    return
+  }
+  try {
     const result = await pollResult(accepted.task_id, generation, () => logsGeneration)
     if (generation !== logsGeneration) {
       return
@@ -503,7 +547,8 @@ async function loadLogs(): Promise<void> {
     }
   } catch (cause) {
     if (generation === logsGeneration) {
-      logsError.value = `读取日志失败：${messageOf(cause)}`
+      logsError.value =
+        `日志任务已排队（任务 #${accepted.task_id}），但查询结果失败：${messageOf(cause)}`
     }
   } finally {
     if (generation === logsGeneration) {
@@ -519,7 +564,8 @@ function logsPage(delta: number): void {
 
 onMounted(() => void loadServers())
 onBeforeUnmount(() => {
-  actionGeneration += 1
+  actionGenerations.clear()
+  loadGeneration += 1
   logsGeneration += 1
   stopPolling()
   if (searchTimer !== null) {
@@ -559,6 +605,9 @@ onBeforeUnmount(() => {
     <RequestError v-if="loadError !== null" :error="loadError" />
     <p v-if="message" class="ops-message" :class="message.kind" role="status">
       {{ message.text }}
+    </p>
+    <p v-if="data?.snapshot_stale" class="ops-message bad" role="alert">
+      采集结果已过期，启停/日志已暂停，请先刷新采集。
     </p>
     <p v-if="lastAttemptFailed" class="ops-message bad" role="alert">
       上次采集失败（{{ formatTime(data?.last_attempt_at ?? null) }}）：{{
@@ -727,7 +776,7 @@ onBeforeUnmount(() => {
                   <button
                     class="btn btn-small"
                     type="button"
-                    :disabled="!item.logs_available || busyKey === itemKey(item)"
+                    :disabled="!item.logs_available || busyKeys[itemKey(item)]"
                     :title="item.logs_available ? '查看最近日志' : item.logs_blocked_reason"
                     @click="openLogs(item)"
                   >
@@ -741,7 +790,7 @@ onBeforeUnmount(() => {
                     class="btn btn-small"
                     :class="{ 'btn-danger': action === 'stop' || action === 'disable' }"
                     type="button"
-                    :disabled="!item.operate_actions.includes(action) || busyKey === itemKey(item)"
+                    :disabled="!item.operate_actions.includes(action) || busyKeys[itemKey(item)]"
                     :title="
                       item.operate_actions.includes(action)
                         ? actionSemantics(item, action)
@@ -749,7 +798,7 @@ onBeforeUnmount(() => {
                     "
                     @click="askAction(item, action)"
                   >
-                    {{ busyKey === itemKey(item) ? '执行中…' : ACTION_LABELS[action] }}
+                    {{ busyKeys[itemKey(item)] ? '执行中…' : ACTION_LABELS[action] }}
                   </button>
                 </PermissionGate>
                 <PermissionGate permission="ops.rename">

@@ -147,7 +147,7 @@ class TemplateStep(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> TemplateStep:
-        if not _STEP_KEY_RE.match(self.key):
+        if not _STEP_KEY_RE.fullmatch(self.key):
             raise ValueError(f"step key {self.key!r} must match {_STEP_KEY_RE.pattern}")
         return self
 
@@ -166,9 +166,9 @@ class TemplateSpec(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> TemplateSpec:
-        if not _NAME_RE.match(self.name):
+        if not _NAME_RE.fullmatch(self.name):
             raise ValueError(f"template name {self.name!r} must match {_NAME_RE.pattern}")
-        if not _VERSION_RE.match(self.version):
+        if not _VERSION_RE.fullmatch(self.version):
             raise ValueError(f"template version {self.version!r} is not a version")
         if not self.steps:
             raise ValueError("a template must have at least one step")
