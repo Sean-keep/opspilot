@@ -452,7 +452,15 @@ class TaskService:
                     "POST /task-runs/{id}/resolve before it can be retried",
                     code="run_unknown_needs_resolution",
                 )
-            if run.status == RUN_SUCCESS and not wanted:
+            if run.status == RUN_SUCCESS:
+                if wanted:
+                    # Explicitly naming a succeeded run must not re-run
+                    # it: SUCCESS is a hard terminal, submit a new task.
+                    raise Conflict(
+                        f"run {run.id} already succeeded; a successful run "
+                        "cannot be retried",
+                        code="run_already_succeeded",
+                    )
                 continue
             candidates.append(run)
 
