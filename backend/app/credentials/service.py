@@ -29,6 +29,8 @@ from backend.app.credentials.models import (
     CRED_ENV_FILE,
     CREDENTIAL_ACTIVE,
     CREDENTIAL_KINDS,
+    GRANTABLE_KINDS,
+    SSH_BINDING_KINDS,
     Credential,
 )
 from backend.app.db.base import utcnow
@@ -142,10 +144,20 @@ class CredentialService:
         return cls.PRIVILEGED_PERMISSION in actor_permissions
 
     @classmethod
-    def can_use_config_ref(
+    def can_use_credential(
         cls, row: Credential, *, actor_id: int | None,
         actor_permissions: frozenset[str] | set[str] = frozenset(),
     ) -> bool:
+        """Borrow = owner, explicit grant, or privileged.
+
+        One model for every borrowing path: an ``env_file`` bundle via
+        ``config_ref`` and an ``ssh_key`` via server binding. Without the
+        SSH half, ``credential_id`` was a bearer handle — any operator
+        could bind someone else's root key to a server entry of their own
+        (or repoint a production server at it) and deploy an artifact of
+        their choosing as root. Ownerless legacy rows are borrowable by
+        privileged holders only.
+        """
         if cls._is_privileged(actor_permissions):
             return True
         if actor_id is None:
@@ -155,7 +167,7 @@ class CredentialService:
         return actor_id in [int(u) for u in (row.config_ref_user_ids or [])]
 
     @classmethod
-    def can_manage_config_ref(
+    def can_manage_credential(
         cls, row: Credential, *, actor_id: int | None,
         actor_permissions: frozenset[str] | set[str] = frozenset(),
     ) -> bool:
@@ -164,10 +176,10 @@ class CredentialService:
         Granting used to imply managing: a granted operator could
         re-grant to anyone, revoke others, rotate the payload or
         reclassify the bundle — quietly widening who receives the
-        secrets. ``can_use`` (borrow for a deploy/template) and
-        ``can_manage`` (change who/what the bundle is) are separate.
-        Ownerless legacy bundles are manageable by privileged holders
-        only, exactly as before.
+        secrets. ``can_use`` (borrow for a deploy/template, bind to a
+        server) and ``can_manage`` (change who/what the credential is)
+        are separate. Ownerless legacy rows are manageable by
+        privileged holders only, exactly as before.
         """
         if cls._is_privileged(actor_permissions):
             return True
@@ -176,6 +188,11 @@ class CredentialService:
             and row.owner_user_id is not None
             and row.owner_user_id == actor_id
         )
+
+    # Names from when only config_ref bundles had ownership; the model
+    # above now covers SSH credentials too.
+    can_use_config_ref = can_use_credential
+    can_manage_config_ref = can_manage_credential
 
     def require_config_ref(
         self, config_ref: str, *, actor_id: int | None = None,
@@ -204,7 +221,7 @@ class CredentialService:
             row is None
             or row.kind not in CONFIG_REF_KINDS
             or row.status != CREDENTIAL_ACTIVE
-            or not self.can_use_config_ref(
+            or not self.can_use_credential(
                 row, actor_id=actor_id, actor_permissions=actor_permissions
             )
         ):
@@ -214,32 +231,77 @@ class CredentialService:
             )
         return row
 
+    def require_ssh_credential(
+        self, credential_id: int, *, actor_id: int | None = None,
+        actor_permissions: frozenset[str] | set[str] = frozenset(),
+    ) -> Credential:
+        """Validate a caller-supplied server ``credential_id`` binding.
+
+        The SSH counterpart of :meth:`require_config_ref`: the credential
+        must be an active ``ssh_key`` (the only kind the Worker will load
+        for a server session) and the caller must own it, hold an explicit
+        grant, or be privileged. Every refusal — missing, wrong kind,
+        retired, someone else's — uses the same message, so binding is
+        not an existence/kind/ownership oracle for probing credential ids.
+        """
+        row = self.get(credential_id)
+        if (
+            row is None
+            or row.kind not in SSH_BINDING_KINDS
+            or row.status != CREDENTIAL_ACTIVE
+            or not self.can_use_credential(
+                row, actor_id=actor_id, actor_permissions=actor_permissions
+            )
+        ):
+            raise ValidationError(
+                "credential_id must reference an active ssh_key credential "
+                "you own or have been granted"
+            )
+        return row
+
     def require_bundle_manager(
         self, credential_id: int, *, actor_id: int | None,
         actor_permissions: frozenset[str] | set[str] = frozenset(),
     ) -> Credential:
-        """Owner/privileged gate for env_file bundle management.
+        """Owner/privileged gate for credential management, every kind.
 
-        Rotating, retiring, reclassifying or granting a bundle changes who
-        gets its secrets; a non-owner operator must not do any of those.
-        Non-bundle credentials keep the plain permission gate.
+        Rotating, retiring, reclassifying or granting a credential
+        changes who gets its secrets; a non-owner operator must not do
+        any of those. This used to wave non-``env_file`` kinds through,
+        so an operator could rotate someone else's root ``ssh_key`` —
+        every server bound to it would then run with a key the operator
+        chose. Ownerless legacy rows: privileged holders only.
         """
         row = self.require(credential_id)
-        if row.kind == CRED_ENV_FILE and not self.can_manage_config_ref(
+        if not self.can_manage_credential(
             row, actor_id=actor_id, actor_permissions=actor_permissions
         ):
-            raise Forbidden("only the bundle owner or an administrator may manage it")
+            raise Forbidden(
+                "only the credential owner or an administrator may manage it"
+            )
         return row
 
     def grant_config_ref(
         self, credential_id: int, *, user_id: int, actor_id: int | None,
         actor_permissions: frozenset[str] | set[str] = frozenset(), revoke: bool = False,
     ) -> Credential:
+        """Grant/revoke one user's right to *borrow* this credential.
+
+        Covers both borrowing paths — ``env_file`` via ``config_ref`` and
+        ``ssh_key`` via server binding — through the one
+        ``config_ref_user_ids`` list. Manage-gated: a borrower cannot
+        re-grant. Kinds nobody can borrow (``ssh_password``,
+        ``sudo_password``) are refused rather than recording a grant
+        that would silently go live if they ever become borrowable.
+        """
         row = self.require_bundle_manager(
             credential_id, actor_id=actor_id, actor_permissions=actor_permissions
         )
-        if row.kind != CRED_ENV_FILE:
-            raise ValidationError("config_ref grants apply to env_file bundles only")
+        if row.kind not in GRANTABLE_KINDS:
+            raise ValidationError(
+                "credential grants apply to env_file bundles and ssh_key "
+                "credentials only"
+            )
         from backend.app.auth.models import User
 
         target = self.session.get(User, user_id)
@@ -275,10 +337,8 @@ class CredentialService:
         if kind not in CREDENTIAL_KINDS:
             raise ValidationError(f"unknown credential kind: {kind!r}")
         row = self.require(credential_id)
-        # A mislabelled bundle is not env_file yet, so require_bundle_manager
-        # would wave it through; gate on ownership/privilege directly.
         # Manage, not use: a granted borrower must not reclassify either.
-        if not self.can_manage_config_ref(
+        if not self.can_manage_credential(
             row, actor_id=actor_id, actor_permissions=actor_permissions
         ):
             raise Forbidden("only the bundle owner or an administrator may reclassify it")

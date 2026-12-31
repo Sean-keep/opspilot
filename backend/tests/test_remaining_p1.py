@@ -1020,6 +1020,73 @@ def test_zombie_deployment_start_and_settle_refused(p1_db: Session) -> None:
         record2.id, "SUCCEEDED", run_id=run.id, run=run) is True
 
 
+def test_unknown_run_cannot_settle_deployment(p1_db: Session) -> None:
+    """Recovery parks a run UNKNOWN (lease released, attempt unchanged).
+
+    The zombie worker that was running that very attempt must not settle
+    the deployment record — that would bypass the human verdict and
+    release the environment mutex. Only SUCCESS/FAILED/CANCELLED settle.
+    """
+    from worker.runner import Runner, RunOutcome
+
+    from backend.app.deployments.models import Deployment
+
+    server, task, run, _step = _seed_zombie_run(p1_db)  # attempt 2, owner "w"
+    app, env = _seed_app_env(p1_db)
+    record = Deployment(application_id=app.id, environment_id=env.id,
+                        kind="DEPLOY", status="RUNNING", release_version="1",
+                        release_id="1", task_id=task.id)
+    p1_db.add(record)
+    # Lease recovery: UNKNOWN, lease_owner cleared, attempt left at 2.
+    run.status = "UNKNOWN"
+    run.lease_owner = ""
+    p1_db.commit()
+
+    zombie = Runner(p1_db, Settings(), worker_id="w")
+    zombie._attempt = 2  # same attempt recovery left behind
+    for status in ("SUCCEEDED", "FAILED", "CANCELLED", "ROLLED_BACK"):
+        assert zombie._deployment_finished(
+            record.id, status, run_id=run.id, run=run) is False
+    # Even without the fence, the reporting run's own UNKNOWN must block:
+    # it is excluded from the other-runs fold, not silently replaced by
+    # the verdict the zombie claims.
+    assert zombie._deployment_finished(
+        record.id, "SUCCEEDED", run_id=run.id) is False
+    # The execute() safety net must not settle it either.
+    zombie._settle_deployment(
+        ClaimedRun(run_id=run.id, task_id=task.id, server_id=server.id,
+                   attempt=2, kind="app.deploy",
+                   params={"deployment_id": record.id},
+                   server_snapshot={}, lease_expires_at=None),
+        run, RunOutcome("SUCCESS", "zombie"))
+    p1_db.expire_all()
+    settled = _must(p1_db.get(Deployment, record.id))
+    assert settled.status == "RUNNING" and settled.finished_at is None
+    run_row = _must(p1_db.get(TaskRun, run.id))
+    assert (run_row.status, run_row.attempt, run_row.lease_owner) == (
+        "UNKNOWN", 2, "")
+
+    # After a human verdict the same attempt settles normally, for each
+    # settleable terminal state.
+    for run_status, dep_status in (("SUCCESS", "SUCCEEDED"),
+                                   ("FAILED", "FAILED"),
+                                   ("CANCELLED", "CANCELLED")):
+        run_row = _must(p1_db.get(TaskRun, run.id))
+        run_row.status = run_status
+        run_row.lease_owner = ""
+        if dep_status != "SUCCEEDED":
+            record = Deployment(application_id=app.id, environment_id=env.id,
+                                kind="DEPLOY", status="RUNNING",
+                                release_version=dep_status,
+                                release_id=dep_status, task_id=task.id)
+            p1_db.add(record)
+        p1_db.commit()
+        assert zombie._deployment_finished(
+            record.id, dep_status, run_id=run.id, run=run) is True
+        p1_db.expire_all()
+        assert _must(p1_db.get(Deployment, record.id)).status == dep_status
+
+
 def test_execute_entry_rejects_stale_claim(p1_db: Session) -> None:
     from shared.task_protocol import TaskLog, TaskStep
     from worker.runner import Runner
@@ -1167,3 +1234,233 @@ def test_idempotency_collision_rereads_winner(p1_db: Session) -> None:
             kind="server.check", title="other", params={},
             server_ids=[server.id], actor_id=1, actor_name="admin",
             idempotency_key="key-1", request_hash="hash-2")
+
+
+# ---------------------------------------------------------------------------
+# Round 3 P1-2: SSH credential ownership (bind / grant / rotate)
+# ---------------------------------------------------------------------------
+def _seed_credential(
+    db: Session, *, owner: str | None, name: str, kind: str = "ssh_key",
+    status: str = "active",
+) -> Credential:
+    row = Credential(
+        name=name, kind=kind, status=status, secret_ref="",
+        payload_encrypted=encrypt_secret("fake-key-material"),
+        owner_user_id=_user(db, owner).id if owner else None,
+        config_ref_user_ids=[],
+    )
+    db.add(row)
+    db.flush()
+    row.secret_ref = f"cred:{row.id}"
+    db.commit()
+    return row
+
+
+def _server_body(name: str, credential_id: int) -> dict[str, Any]:
+    return {"name": name, "hostname": "10.0.0.9", "ssh_user": "root",
+            "credential_id": credential_id}
+
+
+def _server_names(db: Session) -> list[str]:
+    db.expire_all()
+    return sorted(s.name for s in db.scalars(select(Server)))
+
+
+def test_operator_cannot_bind_others_ssh_key_on_create(
+    p1_client: TestClient, p1_db: Session
+) -> None:
+    admin_key = _seed_credential(p1_db, owner="admin", name="prod-root")
+    own_key = _seed_credential(p1_db, owner="operator", name="op-key")
+    own_password = _seed_credential(
+        p1_db, owner="operator", name="op-pass", kind="ssh_password")
+    bundle = _seed_bundle(p1_db, owner="operator", name="op-bundle")
+    retired = _seed_credential(
+        p1_db, owner="operator", name="op-old", status="retired")
+    op = _headers(p1_db, "operator")
+    admin = _headers(p1_db, "admin")
+
+    # Borrowing admin's root key onto a self-made server entry: refused,
+    # and indistinguishably from missing / wrong-kind / retired ids, so
+    # the endpoint is not an existence/kind/ownership oracle.
+    messages = set()
+    for cred_id in (admin_key.id, 999999, own_password.id, bundle.id, retired.id):
+        resp = p1_client.post("/api/v1/servers", headers=op,
+                              json=_server_body(f"s-{cred_id}", cred_id))
+        assert resp.status_code == 422, (cred_id, resp.text)
+        messages.add(resp.json()["message"])
+    assert len(messages) == 1, messages
+    assert _server_names(p1_db) == []
+
+    # Own key binds; privileged admin may bind anyone's.
+    resp = p1_client.post("/api/v1/servers", headers=op,
+                          json=_server_body("mine", own_key.id))
+    assert resp.status_code == 201, resp.text
+    resp = p1_client.post("/api/v1/servers", headers=admin,
+                          json=_server_body("prod", admin_key.id))
+    assert resp.status_code == 201, resp.text
+    resp = p1_client.post("/api/v1/servers", headers=admin,
+                          json=_server_body("prod2", own_key.id))
+    assert resp.status_code == 201, resp.text
+
+
+def test_grant_lets_operator_bind_ssh_key_revoke_stops_new_bindings(
+    p1_client: TestClient, p1_db: Session
+) -> None:
+    admin_key = _seed_credential(p1_db, owner="admin", name="shared-root")
+    operator = _user(p1_db, "operator")
+    op = _headers(p1_db, "operator")
+    op2 = _headers(p1_db, "operator2")
+    admin = _headers(p1_db, "admin")
+
+    grant = p1_client.post(
+        f"/api/v1/credentials/{admin_key.id}/config-ref-grants",
+        headers=admin, json={"user_id": operator.id})
+    assert grant.status_code == 200, grant.text
+    assert operator.id in grant.json()["config_ref_user_ids"]
+
+    resp = p1_client.post("/api/v1/servers", headers=op,
+                          json=_server_body("granted-host", admin_key.id))
+    assert resp.status_code == 201, resp.text
+    server_id = resp.json()["id"]
+    # The grant is per-user: operator2 still cannot borrow.
+    resp = p1_client.post("/api/v1/servers", headers=op2,
+                          json=_server_body("sneaky", admin_key.id))
+    assert resp.status_code == 422, resp.text
+
+    revoke = p1_client.post(
+        f"/api/v1/credentials/{admin_key.id}/config-ref-grants/revoke",
+        headers=admin, json={"user_id": operator.id})
+    assert revoke.status_code == 200, revoke.text
+    # Revoke stops *new* bindings...
+    resp = p1_client.post("/api/v1/servers", headers=op,
+                          json=_server_body("after-revoke", admin_key.id))
+    assert resp.status_code == 422, resp.text
+    # ...but does not unbind or freeze the existing server: editing other
+    # fields, even re-sending the same credential_id, still works.
+    resp = p1_client.patch(
+        f"/api/v1/servers/{server_id}", headers=op,
+        json={"description": "still mine to edit",
+              "credential_id": admin_key.id})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["credential_id"] == admin_key.id
+
+
+def test_update_changing_credential_requires_ownership(
+    p1_client: TestClient, p1_db: Session
+) -> None:
+    # A production server bound (pre-ownership style) to admin's key.
+    server = _seed_active_server(p1_db)
+    other_admin_key = _seed_credential(p1_db, owner="admin", name="other-root")
+    own_key = _seed_credential(p1_db, owner="operator", name="op-key")
+    op = _headers(p1_db, "operator")
+
+    # Unchanged binding: no re-validation, other edits go through.
+    resp = p1_client.patch(f"/api/v1/servers/{server.id}", headers=op,
+                           json={"description": "note"})
+    assert resp.status_code == 200, resp.text
+    resp = p1_client.patch(
+        f"/api/v1/servers/{server.id}", headers=op,
+        json={"credential_id": server.credential_id})
+    assert resp.status_code == 200, resp.text
+
+    # Repointing at someone else's key is new borrowing: refused, and
+    # the stored binding is untouched.
+    resp = p1_client.patch(f"/api/v1/servers/{server.id}", headers=op,
+                           json={"credential_id": other_admin_key.id})
+    assert resp.status_code == 422, resp.text
+    p1_db.expire_all()
+    assert _must(p1_db.get(Server, server.id)).credential_id == server.credential_id
+
+    # Repointing at one's own key is fine.
+    resp = p1_client.patch(f"/api/v1/servers/{server.id}", headers=op,
+                           json={"credential_id": own_key.id})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["credential_id"] == own_key.id
+
+
+def test_ownerless_ssh_key_is_privileged_only(
+    p1_client: TestClient, p1_db: Session
+) -> None:
+    legacy = _seed_credential(p1_db, owner=None, name="legacy-root")
+    operator = _user(p1_db, "operator")
+    op = _headers(p1_db, "operator")
+    admin = _headers(p1_db, "admin")
+
+    # Legacy ownerless key: operator can neither bind nor rotate it.
+    resp = p1_client.post("/api/v1/servers", headers=op,
+                          json=_server_body("legacy-host", legacy.id))
+    assert resp.status_code == 422, resp.text
+    resp = p1_client.post(f"/api/v1/credentials/{legacy.id}/rotate",
+                          headers=op, json={"secret": "attacker-key"})
+    assert resp.status_code == 403, resp.text
+
+    # Privileged admin binds and rotates it, and can grant it out —
+    # the migration path for stock keys nobody owns.
+    resp = p1_client.post("/api/v1/servers", headers=admin,
+                          json=_server_body("legacy-host", legacy.id))
+    assert resp.status_code == 201, resp.text
+    resp = p1_client.post(
+        f"/api/v1/credentials/{legacy.id}/config-ref-grants",
+        headers=admin, json={"user_id": operator.id})
+    assert resp.status_code == 200, resp.text
+    resp = p1_client.post("/api/v1/servers", headers=op,
+                          json=_server_body("legacy-host-2", legacy.id))
+    assert resp.status_code == 201, resp.text
+    resp = p1_client.post(f"/api/v1/credentials/{legacy.id}/rotate",
+                          headers=admin, json={"secret": "rotated-by-admin"})
+    assert resp.status_code == 200, resp.text
+
+
+def test_rotate_others_credential_forbidden_every_kind(
+    p1_client: TestClient, p1_db: Session
+) -> None:
+    op = _headers(p1_db, "operator")
+    admin = _headers(p1_db, "admin")
+    operator = _user(p1_db, "operator")
+
+    for kind in ("ssh_key", "ssh_password", "sudo_password"):
+        cred = _seed_credential(p1_db, owner="admin", name=f"admin-{kind}",
+                                kind=kind)
+        resp = p1_client.post(f"/api/v1/credentials/{cred.id}/rotate",
+                              headers=op, json={"secret": "attacker-chosen"})
+        assert resp.status_code == 403, (kind, resp.text)
+
+    # A grant is use, not manage: borrowing the key does not allow
+    # rotating (rekeying) it either.
+    admin_key = _seed_credential(p1_db, owner="admin", name="granted-root")
+    p1_client.post(f"/api/v1/credentials/{admin_key.id}/config-ref-grants",
+                   headers=admin, json={"user_id": operator.id})
+    resp = p1_client.post(f"/api/v1/credentials/{admin_key.id}/rotate",
+                          headers=op, json={"secret": "attacker-chosen"})
+    assert resp.status_code == 403, resp.text
+    # Nor re-granting it onward.
+    resp = p1_client.post(
+        f"/api/v1/credentials/{admin_key.id}/config-ref-grants",
+        headers=op, json={"user_id": _user(p1_db, "operator2").id})
+    assert resp.status_code == 403, resp.text
+
+    # Owner rotates own; privileged admin rotates anyone's.
+    own_key = _seed_credential(p1_db, owner="operator", name="op-key")
+    resp = p1_client.post(f"/api/v1/credentials/{own_key.id}/rotate",
+                          headers=op, json={"secret": "my-new-key"})
+    assert resp.status_code == 200, resp.text
+    resp = p1_client.post(f"/api/v1/credentials/{own_key.id}/rotate",
+                          headers=admin, json={"secret": "admin-rotated"})
+    assert resp.status_code == 200, resp.text
+
+
+def test_grant_refuses_non_borrowable_kinds(
+    p1_client: TestClient, p1_db: Session
+) -> None:
+    admin = _headers(p1_db, "admin")
+    operator = _user(p1_db, "operator")
+    # ssh_password/sudo_password have no borrowing path (the Worker only
+    # loads ssh_key for a server), so a grant on them is refused rather
+    # than recorded as dead config.
+    for kind in ("ssh_password", "sudo_password"):
+        cred = _seed_credential(p1_db, owner="admin", name=f"admin-{kind}",
+                                kind=kind)
+        resp = p1_client.post(
+            f"/api/v1/credentials/{cred.id}/config-ref-grants",
+            headers=admin, json={"user_id": operator.id})
+        assert resp.status_code == 422, (kind, resp.text)
