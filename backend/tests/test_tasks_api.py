@@ -432,14 +432,62 @@ class TestLogs:
 
 
 class TestSse:
-    def test_events_require_a_token(self, client: TestClient, db: Session) -> None:
+    def _ticket(self, client: TestClient, db: Session, task_id: int) -> str:
+        from backend.app.auth.service import AuthService
+
+        user = AuthService(db).get_user_by_username("admin")
+        assert user is not None
+        token = create_access_token(user.id, user.username)
+        resp = client.post(
+            f"/api/v1/tasks/{task_id}/events/ticket", headers=_auth(token)
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["expires_in"] == 60
+        return str(body["ticket"])
+
+    def test_events_require_a_ticket(self, client: TestClient, db: Session) -> None:
         task, _ = _seed_run(db)
         resp = client.get(f"/api/v1/tasks/{task.id}/events")
         assert resp.status_code == 401
 
-    def test_events_reject_a_garbage_token(self, client: TestClient, db: Session) -> None:
+    def test_events_reject_a_garbage_ticket(self, client: TestClient, db: Session) -> None:
         task, _ = _seed_run(db)
-        resp = client.get(f"/api/v1/tasks/{task.id}/events", params={"token": "nope"})
+        resp = client.get(f"/api/v1/tasks/{task.id}/events", params={"ticket": "nope"})
+        assert resp.status_code == 401
+
+    def test_events_refuse_the_access_token_in_the_url(
+        self, client: TestClient, db: Session
+    ) -> None:
+        """The old ?token= form is gone: access tokens must not reach logs."""
+        from backend.app.auth.service import AuthService
+
+        task, _ = _seed_run(db)
+        user = AuthService(db).get_user_by_username("admin")
+        assert user is not None
+        token = create_access_token(user.id, user.username)
+        for params in ({"token": token}, {"ticket": token}):
+            resp = client.get(f"/api/v1/tasks/{task.id}/events", params=params)
+            assert resp.status_code == 401
+
+    def test_ticket_is_single_use_and_task_bound(
+        self, client: TestClient, db: Session
+    ) -> None:
+        task, _ = _seed_run(db, status=RUN_SUCCESS)
+        other, _ = _seed_run(db, status=RUN_SUCCESS)
+        ticket = self._ticket(client, db, task.id)
+        # Wrong task: refused (and not consumed for its own task).
+        resp = client.get(f"/api/v1/tasks/{other.id}/events", params={"ticket": ticket})
+        assert resp.status_code == 401
+        with client.stream(
+            "GET", f"/api/v1/tasks/{task.id}/events", params={"ticket": ticket}
+        ) as resp:
+            assert resp.status_code == 200
+            for line in resp.iter_lines():
+                if line.startswith("event: done"):
+                    break
+        # Replay of the same ticket: refused.
+        resp = client.get(f"/api/v1/tasks/{task.id}/events", params={"ticket": ticket})
         assert resp.status_code == 401
 
     def test_events_stream_frames_for_a_finished_task(
@@ -449,16 +497,11 @@ class TestSse:
         db.add(TaskLog(run_id=run.id, seq=1, message="hello from the worker", level="info"))
         db.commit()
 
-        from backend.app.auth.service import AuthService
-
-        user = AuthService(db).get_user_by_username("admin")
-        assert user is not None
-        token = create_access_token(user.id, user.username)
-
+        ticket = self._ticket(client, db, _task.id)
         with client.stream(
             "GET",
             f"/api/v1/tasks/{_task.id}/events",
-            params={"token": token},
+            params={"ticket": ticket},
         ) as resp:
             assert resp.status_code == 200
             assert resp.headers["content-type"].startswith("text/event-stream")
@@ -472,5 +515,4 @@ class TestSse:
         assert "event: hello" in text
         assert "hello from the worker" in text
         assert "event: done" in text
-        # The stream must never leak a bearer token back out.
-        assert token not in text.split("data:")[-1]
+        assert ticket not in text

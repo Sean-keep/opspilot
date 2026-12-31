@@ -142,6 +142,9 @@ class DeployPort:
             return self._ok(argv, f"{self.checksum}  {args[-1]}\n")
 
         if head == "tar":
+            if "-tvzf" in args:
+                # Member pre-screen listing: a clean, empty listing.
+                return self._ok(argv)
             # tar -xzf <artifact> -C <target> --strip-components=1
             target = args[args.index("-C") + 1]
             self.exists.add(target)
@@ -454,7 +457,7 @@ class TestFailureBeforeTheSwitch:
     ) -> None:
         sid = _seed_server(db)
         _task, run, dep = _seed_deployment(db, sid, previous="1.4.1")
-        port = DeployPort(checksum=CHECKSUM, fail_at=("curl", "-fsSL"))
+        port = DeployPort(checksum=CHECKSUM, fail_at=("curl", "-fsS"))
 
         outcome = _execute(db, settings, port)
         assert outcome.status == "FAILED"

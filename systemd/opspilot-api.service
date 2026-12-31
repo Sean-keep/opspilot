@@ -12,7 +12,9 @@ Group=opspilot
 WorkingDirectory=/opt/opspilot
 EnvironmentFile=-/etc/opspilot/opspilot.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/opspilot/.venv/bin/python -m uvicorn backend.app.main:app --host ${OPSPILOT_API_HOST} --port ${OPSPILOT_API_PORT}
+# --no-access-log: uvicorn's access log records full URLs; SSE tickets
+# travel in the query string and must not be written to the journal.
+ExecStart=/opt/opspilot/.venv/bin/python -m uvicorn backend.app.main:app --host ${OPSPILOT_API_HOST} --port ${OPSPILOT_API_PORT} --no-access-log
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s

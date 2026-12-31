@@ -756,7 +756,7 @@ def test_install_release_refuses_a_lock_file_outside_the_release() -> None:
 def test_fetch_release_refuses_a_checksum_mismatch() -> None:
     port = RecordingPort(
         {
-            "curl": _ok(),
+            "curl": _ok("200"),
             "sha256sum": _ok("deadbeef  /opt/opspilot/apps/demo/releases/1.artifact\n"),
         }
     )
@@ -785,7 +785,7 @@ def test_fetch_release_creates_the_releases_directory_before_curl() -> None:
     port = RecordingPort(
         {
             "mkdir": _ok(),
-            "curl": _ok(),
+            "curl": _ok("200"),
             "sha256sum": _ok("0" * 64 + "  x.artifact\n"),
         }
     )

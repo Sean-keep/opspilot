@@ -184,9 +184,12 @@ S3 起的所有**动作**执行也只在 Worker。
 ## 前端
 
 - Token 存 `localStorage`，只作 Bearer 头发送，不进 cookie —— 避免 CSRF。
-- **注意：** SSE 的 `EventSource` 无法自定义请求头，所以任务事件流把 token 放在查询参数里。
-  该端点在后端单独校验，且只允许读事件流。这是文档化的取舍，不是疏漏；若反代能保留
-  Authorization 头，应改成走头。
+- SSE 的 `EventSource` 无法自定义请求头，所以任务事件流走短期 ticket：
+  先用 Bearer 头调 `POST /tasks/{id}/events/ticket` 换一张 60 秒、绑定单个
+  任务、单次使用的 ticket，查询参数里只放 ticket，访问 token 本身永不进
+  URL（旧的 `?token=` 形式已被拒绝）。连接时后端复检用户状态与 `task.read`
+  权限；部署生成的 nginx 配置用不带查询串的 log_format，uvicorn 关
+  access log，ticket 不落日志。
 - 前端从不渲染 `details` 字段里的任意内容，只渲染 `code` / `message` / `request_id`。
 
 ## 不做的事
