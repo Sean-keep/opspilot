@@ -41,6 +41,7 @@ from backend.app.inventory.models import (
     ServerGroup,
     ServerGroupMember,
 )
+from backend.app.opsmgmt.models import OpsTaskName, OpsTaskSnapshot
 
 __all__ = [
     "ApiIdempotency",
@@ -51,6 +52,8 @@ __all__ = [
     "Credential",
     "Deployment",
     "LeaseRecovery",
+    "OpsTaskName",
+    "OpsTaskSnapshot",
     "OutboxEvent",
     "Permission",
     "Role",

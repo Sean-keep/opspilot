@@ -55,6 +55,14 @@ PERMISSION_CATALOG: dict[str, str] = {
     "deployment.read": "View deployment records and releases",
     "deployment.create": "Deploy a pinned release to target servers",
     "deployment.rollback": "Create a rollback task to restore a previous release",
+    # -- ops management (运维管理, read-only discovery) -------------------
+    # Reading the snapshot is safe for viewer; triggering a collection runs
+    # commands on the host (read-only ones, but still) and renaming changes
+    # what everyone sees, so both sit with operator. Full cron/python
+    # command lines are only returned to holders of ops.refresh/ops.rename.
+    "ops.read": "View discovered systemd/Supervisor/cron/Python tasks",
+    "ops.refresh": "Trigger a read-only task discovery collection on a server",
+    "ops.rename": "Rename a discovered task (display name only)",
     # -- danger zone (S5+) ----------------------------------------------
     "service.manage": "Restart or stop a managed service on a target server",
     "middleware.install": "Install or reconfigure MySQL, Redis, Nginx, or Supervisor",
@@ -92,6 +100,9 @@ DEFAULT_ROLES: dict[str, RoleSpec] = {
             "deployment.read",
             "deployment.create",
             "deployment.rollback",
+            "ops.read",
+            "ops.refresh",
+            "ops.rename",
             "service.manage",
         ],
     },
@@ -104,6 +115,7 @@ DEFAULT_ROLES: dict[str, RoleSpec] = {
             "task.read",
             "app.read",
             "deployment.read",
+            "ops.read",
         ],
     },
 }

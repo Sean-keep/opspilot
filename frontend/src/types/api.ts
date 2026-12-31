@@ -424,3 +424,63 @@ export interface RollbackCreateBody {
   reason?: string
   confirm: true
 }
+
+// ---------------------------------------------------------------------------
+// 运维管理: read-only discovery of systemd / Supervisor / cron / Python tasks
+// ---------------------------------------------------------------------------
+
+export type OpsSource = 'systemd' | 'supervisor' | 'cron' | 'python'
+
+/**
+ * One discovered task. `detail.command` is a full command line and is only
+ * populated for operator-level callers — for a viewer the backend blanks it
+ * and sets `detail.command_masked`. Never render a command from anywhere
+ * else (raw_name deliberately does not embed one).
+ */
+export interface OpsTaskOut {
+  source: OpsSource
+  raw_name: string
+  /** Effective display name: custom_name when set, else default_name. */
+  name: string
+  default_name: string
+  custom_name: string
+  status: string
+  pid: number | null
+  uptime_seconds: number | null
+  next_run_at: string | null
+  detail: Record<string, unknown>
+}
+
+export interface OpsTaskListOut {
+  server_id: number
+  /** When the returned items were collected; null = never collected. */
+  collected_at: string | null
+  snapshot_status: 'ok' | 'partial' | null
+  /** Per-source degradation notes, e.g. Supervisor not detected. */
+  source_errors: Record<string, string>
+  last_attempt_at: string | null
+  last_attempt_status: string | null
+  last_attempt_error: string
+  counts: {
+    total: number
+    by_source: Record<string, number>
+    by_status: Record<string, number>
+  }
+  items: OpsTaskOut[]
+}
+
+export interface OpsRenameBody {
+  server_id: number
+  source: OpsSource
+  raw_name: string
+  /** Empty restores the default name. */
+  custom_name: string
+}
+
+export interface OpsRenameOut {
+  server_id: number
+  source: OpsSource
+  raw_name: string
+  custom_name: string
+  name: string
+}

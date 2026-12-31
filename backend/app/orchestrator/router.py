@@ -84,6 +84,10 @@ KIND_PERMISSIONS: dict[str, str] = {
     "template.apply": "template.apply",
     "app.deploy": "deployment.create",
     "app.rollback": "deployment.rollback",
+    # Discovery only reads the host, but it still runs commands on it and
+    # stores full command lines server-side. A viewer holding ops.read +
+    # task.create must not be able to trigger a collection.
+    "ops.discover": "ops.refresh",
 }
 
 #: Categories whose templates reconfigure a shared service; mirrors
@@ -156,7 +160,9 @@ def create_task(
             response.status_code = 200
         return TaskOut(**service.to_out(task))
 
-    if payload.kind == "server.check":
+    if payload.kind in {"server.check", "ops.discover"}:
+        # Both are fixed read-only collections: the caller names targets,
+        # never commands. Params are rebuilt server-side, as everywhere.
         _reject_unknown_params(payload.kind, params, set())
         inventory = InventoryService(service.session)
         for server_id in dict.fromkeys(server_ids):

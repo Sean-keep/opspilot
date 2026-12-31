@@ -17,6 +17,7 @@ from backend.app.credentials.router import router as credentials_router
 from backend.app.deployments.router import app_router as deploy_router
 from backend.app.deployments.router import router as deployments_router
 from backend.app.inventory.router import router as inventory_router
+from backend.app.opsmgmt.router import router as ops_router
 from backend.app.orchestrator.router import router as tasks_router
 from backend.app.orchestrator.router import run_router as task_runs_router
 
@@ -31,6 +32,7 @@ api_v1.include_router(deployments_router)
 api_v1.include_router(deploy_router)
 api_v1.include_router(tasks_router)
 api_v1.include_router(task_runs_router)
+api_v1.include_router(ops_router)
 
 root = AppRouter()
 root.include_router(health.router)
